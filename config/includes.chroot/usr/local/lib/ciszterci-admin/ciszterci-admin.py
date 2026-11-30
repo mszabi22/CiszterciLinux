@@ -3759,6 +3759,236 @@ def tm_tpl_parse(tpl):
     return {"hh": int(m.group(1)), "mm": int(m.group(2)), "days": days, "warn": warn}
 
 
+# ---------------------------------------------------------------- UPDATE modul (GitHub "update" mappa)
+# A tároló "update" mappájában lévő *.sh scriptek nevük szerinti sorrendben, root jogokkal futnak le.
+# Minden script csak egyszer: a célgépen a végrehajtott scriptek neve és verziója (git blob SHA) a
+# UPD_STATE fájlban van nyilvántartva. Módosult script (azonos név, más tartalom) újra függőben lesz.
+UPD_DIR_NAME = "update"          # a GitHub-tároló mappája (a UPDATE_URL tárolójában, ugyanazon az ágon)
+# ha ide teljes GitHub-linket írtak (…/tree/ÁG/update), abból csak a mappa neve marad
+UPD_DIR_NAME = re.sub(r"^https?://github\.com/[^/]+/[^/]+/tree/[^/]+/", "", UPD_DIR_NAME).strip("/")
+_upd_m = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/", UPDATE_URL)
+UPD_OWNER, UPD_REPO, UPD_BRANCH = _upd_m.groups() if _upd_m else ("", "", "main")
+UPD_API = f"https://api.github.com/repos/{UPD_OWNER}/{UPD_REPO}/contents/{UPD_DIR_NAME}?ref={UPD_BRANCH}"
+UPD_RAW = f"https://raw.githubusercontent.com/{UPD_OWNER}/{UPD_REPO}/{UPD_BRANCH}/{UPD_DIR_NAME}/"
+UPD_WEB = f"https://github.com/{UPD_OWNER}/{UPD_REPO}/tree/{UPD_BRANCH}/{UPD_DIR_NAME}"
+UPD_STATE = f"/var/lib/{APP_NAME}/update-state.json"
+UPD_LOG = f"/var/log/{APP_NAME}-update.log"
+UPD_LOCK = f"/run/{APP_NAME}-update.lock"
+UPD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.sh$")
+UPD_MAX_FILE = 1_000_000
+UPD_MAX_FILES = 200
+UPD_TIMEOUT = 1800               # egy script legfeljebb ennyi másodpercig futhat
+UPD_TITLE = APP_NAME.split("-")[0].title() + " UPDATE"
+
+
+def upd_list(cache_path=None):
+    """Az update mappa tartalma a GitHub API-ból: [{name, sha, size}], név szerint rendezve.
+    Ha van cache_path, ETag-gel kérdez (a 304-es válasz nem számít bele a GitHub kérésszámlálójába)."""
+    headers = {"User-Agent": APP_NAME + "-updater", "Accept": "application/vnd.github+json"}
+    cache = {}
+    if cache_path:
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            cache = {}
+        if cache.get("etag") and cache.get("items") is not None and cache.get("url") == UPD_API:
+            headers["If-None-Match"] = cache["etag"]
+    req = urllib.request.Request(UPD_API, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read(4_000_000)
+            etag = r.headers.get("ETag", "")
+        listing = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and cache.get("items") is not None:
+            return cache["items"]
+        if e.code == 404:
+            raise RuntimeError(f"Az update mappa nem található a GitHubon: {UPD_WEB}")
+        if e.code in (403, 429):
+            raise RuntimeError("A GitHub átmenetileg korlátozta a lekérdezéseket (óránként kevés kérés engedett ugyanarról az IP-címről). Próbáld később.")
+        raise RuntimeError(f"GitHub-hiba a lista lekérésekor: HTTP {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError(f"Nem érhető el a GitHub: {e}")
+    if not isinstance(listing, list):
+        raise RuntimeError("Váratlan válasz a GitHubtól: az update nem mappa.")
+    items = []
+    for it in listing:
+        if not isinstance(it, dict) or it.get("type") != "file":
+            continue
+        name, sha = str(it.get("name", "")), str(it.get("sha", ""))
+        if UPD_NAME_RE.match(name) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            items.append({"name": name, "sha": sha, "size": int(it.get("size") or 0)})
+    items.sort(key=lambda x: x["name"])
+    if len(items) > UPD_MAX_FILES:
+        raise RuntimeError(f"Túl sok frissítés-script az update mappában (több mint {UPD_MAX_FILES}).")
+    if cache_path and etag:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"etag": etag, "url": UPD_API, "items": items}, f)
+        except OSError:
+            pass
+    return items
+
+
+def upd_state():
+    """A célgépen végrehajtott frissítések nyilvántartása (bárki olvashatja)."""
+    try:
+        with open(UPD_STATE, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    if not isinstance(st, dict):
+        st = {}
+    for k in ("applied", "failed"):
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    return st
+
+
+def upd_classify(items, st):
+    """Állapot: done (megvan), new (új), changed (módosult a tárolóban), failed (korábbi futás hibás)."""
+    out = []
+    for it in items:
+        a = st["applied"].get(it["name"])
+        if a and a.get("sha") == it["sha"]:
+            status = "done"
+        elif a:
+            status = "changed"
+        elif it["name"] in st["failed"]:
+            status = "failed"
+        else:
+            status = "new"
+        out.append(dict(it, status=status, pending=status != "done",
+                        when=(a or st["failed"].get(it["name"]) or {}).get("when", "")))
+    return out
+
+
+def upd_git_sha(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def upd_fetch(name):
+    if not UPD_NAME_RE.match(name):
+        raise RuntimeError(f"Érvénytelen fájlnév: {name}")
+    url = UPD_RAW + urllib.parse.quote(name)
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.hostname != "raw.githubusercontent.com":
+        raise RuntimeError("Csak a GitHub (raw.githubusercontent.com) HTTPS-címéről tölthető le.")
+    req = urllib.request.Request(url, headers={"User-Agent": APP_NAME + "-updater", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read(UPD_MAX_FILE + 1)
+    if len(data) > UPD_MAX_FILE:
+        raise RuntimeError(f"{name}: gyanúsan nagy fájl, nem fogadom el.")
+    return data
+
+
+def upd_save(st):
+    os.makedirs(os.path.dirname(UPD_STATE), exist_ok=True)
+    put(UPD_STATE, json.dumps(st, indent=1, ensure_ascii=False, sort_keys=True), 0o644)
+
+
+def upd_now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def upd_run_items(items, say):
+    """A megadott scriptek letöltése, ellenőrzése és futtatása (root). Az első hibánál megáll.
+    items: [{name, sha}], a sha a felhasználó által jóváhagyott verzió: ha a letöltött tartalom mást ad, nem fut."""
+    import fcntl
+    import tempfile
+    lock = open(UPD_LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise RuntimeError("Már fut egy másik frissítés.")
+    done = 0
+    with tempfile.TemporaryDirectory(prefix="upd-") as tmp:
+        os.chmod(tmp, 0o700)
+        for it in items:
+            name, sha = str(it.get("name", "")), str(it.get("sha", ""))
+            if not UPD_NAME_RE.match(name) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise RuntimeError(f"Érvénytelen frissítés-azonosító: {name}")
+            say(f"=== {name} ({sha[:8]}) ===")
+            data = upd_fetch(name)
+            if upd_git_sha(data) != sha:
+                raise RuntimeError(f"{name}: a GitHubon közben megváltozott a tartalom. Keress újra frissítést.")
+            if b"\0" in data or not data.strip():
+                raise RuntimeError(f"{name}: nem szöveges vagy üres script.")
+            path = os.path.join(tmp, name)
+            with open(path, "wb") as f:
+                f.write(data)
+            os.chmod(path, 0o700)
+            env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
+                   "DEBIAN_FRONTEND": "noninteractive", "HOME": "/root", "UPDATE_NAME": name,
+                   "UPDATE_SHA": sha, "UPDATE_APP": APP_NAME}
+            p = subprocess.Popen(["/bin/bash", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, cwd="/", env=env, text=True, errors="replace",
+                                 start_new_session=True)
+            timer = threading.Timer(UPD_TIMEOUT, lambda: os.killpg(p.pid, 9))
+            timer.start()
+            try:
+                with open(UPD_LOG, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n[{upd_now()}] === {name} ({sha}) ===\n")
+                    for line in p.stdout:
+                        say(line.rstrip("\n"))
+                        lf.write(line)
+                rc = p.wait()
+            finally:
+                timer.cancel()
+            st = upd_state()
+            if rc == 0:
+                st["applied"][name] = {"sha": sha, "when": upd_now()}
+                st["failed"].pop(name, None)
+                upd_save(st)
+                done += 1
+                say(f"{name}: kész.")
+            else:
+                st["failed"][name] = {"sha": sha, "when": upd_now(), "rc": rc}
+                upd_save(st)
+                raise RuntimeError(f"{name} hibával leállt (kilépési kód: {rc}); a többi frissítés nem futott le. "
+                                   f"Részletek: {UPD_LOG}")
+    return done
+
+
+def op_upd_run(r):
+    items = r.get("items") or []
+    if not items:
+        return "Nincs végrehajtandó frissítés."
+    n = upd_run_items(items, hlog)
+    return f"{n} frissítés sikeresen végrehajtva."
+
+
+def op_upd_mark(r):
+    """Megjelölés elvégzettnek futtatás nélkül (pl. kézzel már elvégzett, vagy nem kívánt frissítések)."""
+    st = upd_state()
+    n = 0
+    for it in r.get("items") or []:
+        name, sha = str(it.get("name", "")), str(it.get("sha", ""))
+        if UPD_NAME_RE.match(name) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            st["applied"][name] = {"sha": sha, "when": upd_now(), "marked": True}
+            st["failed"].pop(name, None)
+            n += 1
+    upd_save(st)
+    return f"{n} frissítés megjelölve elvégzettként (nem futott le)."
+
+
+def updates_cli_main():
+    """--run-updates: a függőben lévő frissítések végrehajtása felület nélkül (pl. az Időzítőből, rendszerszinten)."""
+    try:
+        pend = [i for i in upd_classify(upd_list(), upd_state()) if i["pending"]]
+        if not pend:
+            print("Nincs függőben lévő frissítés.")
+            return 0
+        n = upd_run_items(pend, print)
+        print(f"{n} frissítés végrehajtva.")
+        return 0
+    except RuntimeError as e:
+        print(f"Hiba: {e}")
+        return 1
+
+
 OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremove,
        "chrony": op_chrony, "chrony_ctl": op_chrony_ctl, "time": op_time,
        "wg_list": op_wg_list, "wg_save": op_wg_save, "wg_up": op_wg_up, "wg_down": op_wg_down,
@@ -3775,7 +4005,8 @@ OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremov
        "tc_open": op_tc_open, "tc_close": op_tc_close, "tc_info": op_tc_info, "tc_create": op_tc_create,
        "gd_prepare": op_gd_prepare, "pc_apply": op_pc_apply, "pc_status": op_pc_status,
        "timer_list": op_timer_list, "timer_save": op_timer_save, "timer_template": op_timer_template,
-       "timer_cancel": op_timer_cancel}
+       "timer_cancel": op_timer_cancel,
+       "upd_run": op_upd_run, "upd_mark": op_upd_mark}
 
 
 def helper_main():
@@ -3792,7 +4023,7 @@ def helper_main():
 
 
 VPN_OPS = ("wg_list", "wg_up", "wg_down")
-FRESH_AUTH_OPS = ("login", "self_update", "self_rollback", "pc_apply")      # ezeknél a művelet mindig új hitelesítést kér (nem használja a már hitelesített segédet)
+FRESH_AUTH_OPS = ("login", "self_update", "self_rollback", "pc_apply", "upd_run")      # ezeknél a művelet mindig új hitelesítést kér (nem használja a már hitelesített segédet)
 
 
 def vpn_helper_main():
@@ -4117,6 +4348,10 @@ XP_SVG["timer"] = ('<circle cx="11" cy="11" r="6" fill="url(#a)" stroke="#0b2a7a
                    '<circle cx="24" cy="26" r="1.8" fill="#222"/>'
                    '<path d="M14 42 L18 38 M34 38 L38 42" stroke="#0b2a7a" stroke-width="3" stroke-linecap="round"/>')
 XP_FALLBACK_ICON["timer"] = "appointment-soon"
+XP_SVG["upd"] = ('<circle cx="24" cy="24" r="19" fill="url(#a)" stroke="#0b2a7a" stroke-width="2"/>'
+                  '<path d="M24 10 V28 M15 20 L24 29 L33 20" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>'
+                  '<path d="M13 36 H35" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/>')
+XP_FALLBACK_ICON["upd"] = "system-software-update"
 XP_CSS = """
 window.xp, window.xp.background, window.xp.dialog { background-color: #ECE9D8; background-image: none; color: #000000; }
 .xp box, .xp grid, .xp buttonbox, .xp .dialog-vbox, .xp .dialog-action-area { background-color: transparent; background-image: none; }
@@ -4290,6 +4525,8 @@ def gui_main(helper=None, run=True):
                  "Programok keresése, telepítése, eltávolítása, rendszerfrissítés és takarítás (apt és Flatpak)."),
                 ("Szülői felügyelet", self.page_parental, "parental",
                  "Napi gépidő-korlát és webes tartalomszűrés felhasználóknak és csoportoknak."),
+                (UPD_TITLE, self.page_upd_scripts, "upd",
+                 "Frissítések letöltése a GitHub update mappából, és végrehajtásuk root jogokkal (verziókövetéssel)."),
                 ("Időzítő", self.page_timer, "timer",
                  "Időzített feladatok grafikus szerkesztése (cron), és a gép automatikus kikapcsolása."),
                 ("Titkosítás", self.page_crypto, "crypto",
@@ -4317,6 +4554,7 @@ def gui_main(helper=None, run=True):
             self.us_idx = [p[0] for p in pages].index("Felhasználók")
             self.pc_idx = [p[0] for p in pages].index("Szülői felügyelet")
             self.tm_idx = [p[0] for p in pages].index("Időzítő")
+            self.upd_idx = [p[0] for p in pages].index(UPD_TITLE)
             self.cloud_idx = [p[0] for p in pages].index("Felhő tárhely")
             self.pm_loaded, self.pm_seq = False, 0
             self.nav_hist, self.nav_pos = [-1], 0
@@ -4442,6 +4680,8 @@ def gui_main(helper=None, run=True):
                     self.pc_on_show()
                 if idx == self.tm_idx:
                     self.tm_on_show()
+                if idx == self.upd_idx:
+                    self.upd_on_show()
             self.b_back.set_sensitive(self.nav_pos > 0)
             self.b_fwd.set_sensitive(self.nav_pos < len(self.nav_hist) - 1)
             self.b_up.set_sensitive(idx >= 0)
@@ -7279,6 +7519,126 @@ def gui_main(helper=None, run=True):
             d.destroy()
             return res
 
+
+        # ------------------------------------------------ UPDATE modul
+        UPD_STATUS_TXT = {"done": "Megvan", "new": "Új, függőben", "changed": "Módosult, függőben",
+                          "failed": "Korábban hibás, függőben"}
+
+        def page_upd_scripts(self):
+            b = self.mk_page(UPD_TITLE,
+                             "A GitHub-tároló update mappájából letölti a frissítéseket (bash scripteket), és root jogokkal "
+                             "lefuttatja azokat, amelyek ezen a gépen még nem futottak le.")
+            self.head(b, "Forrás és működés")
+            l = self.lab(f"Forrás: {UPD_WEB}")
+            l.set_selectable(True)
+            b.pack_start(l, False, False, 0)
+            b.pack_start(self.lab(
+                "Minden frissítés egy .sh script az update mappában (pl. 001-jogok.sh, 002-extra-program.sh). A scriptek "
+                "névsorrendben futnak, root jogokkal, felügyelet nélkül (apt-hez a DEBIAN_FRONTEND=noninteractive be van "
+                "állítva); a nulla kilépési kód jelenti a sikert. A gép nyilvántartja a végrehajtott scriptek nevét és "
+                "verzióját, ezért egy script csak egyszer fut le. Ha egy már lefutott script tartalma a GitHubon megváltozik, "
+                "újra függőben lesz, ezért a scriptek legyenek újrafuttatás-biztosak. Hibánál a futás megáll, és a hibás "
+                "script a következő alkalommal újra próbálkozik."), False, False, 0)
+            self.upd_info = self.lab("")
+            b.pack_start(self.upd_info, False, False, 0)
+            self.upd_items, self.upd_checked_once, self.upd_checking = [], False, False
+            self.upd_store = Gtk.ListStore(str, str, str, str, str, str, str)
+            self.upd_tv, sw = self.pm_list_view(self.upd_store, [
+                ("Frissítés", 0, False, True, 0), ("Állapot", 1, False, False, 1), ("Verzió", 2, False, False, 2),
+                ("Méret", 3, False, False, None), ("Utolsó futás", 4, False, False, 4)])
+            self.upd_tv.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+            b.pack_start(sw, True, True, 0)
+            row = Gtk.Box(spacing=8)
+            row.pack_start(self.btn("Frissítések keresése", lambda *_: self.upd_check()), False, False, 0)
+            row.pack_start(self.btn("Függő frissítések végrehajtása", self.upd_run_pending), False, False, 0)
+            b.pack_start(row, False, False, 0)
+            row2 = Gtk.Box(spacing=8)
+            row2.pack_start(self.btn("Kijelöltek újrafuttatása", self.upd_run_selected), False, False, 0)
+            row2.pack_start(self.btn("Kijelöltek megjelölése elvégzettnek (futtatás nélkül)", self.upd_mark_selected),
+                            False, False, 0)
+            b.pack_start(row2, False, False, 0)
+            b.pack_start(self.lab(f"Felület nélkül, rendszerszinten (pl. az Időzítőből) így futtatható a függő frissítések "
+                                  f"végrehajtása: {APP_NAME} --run-updates"), False, False, 0)
+            return b
+
+        def upd_on_show(self):
+            self.upd_render()
+            if not self.upd_checked_once:
+                self.upd_check()
+
+        def upd_render(self):
+            st = upd_state()
+            self.upd_cls = upd_classify(self.upd_items, st)
+            self.upd_store.clear()
+            for it in self.upd_cls:
+                self.upd_store.append([it["name"], self.UPD_STATUS_TXT[it["status"]], it["sha"][:8],
+                                       f"{it['size']} B", it["when"], it["sha"], it["status"]])
+            pend = sum(1 for i in self.upd_cls if i["pending"])
+            if not self.upd_checked_once:
+                self.upd_info.set_text("A lista még nincs lekérve.")
+            else:
+                self.upd_info.set_text(f"{len(self.upd_cls)} frissítés a tárolóban, ebből {pend} függőben.")
+
+        def upd_check(self):
+            if self.upd_checking:
+                return
+            self.upd_checking = True
+            self.status.set_text("Frissítések keresése…")
+            cache = os.path.expanduser(f"~/.cache/{APP_NAME}/update-listing.json")
+
+            def work():
+                try:
+                    res, err = upd_list(cache), None
+                except RuntimeError as e:
+                    res, err = None, str(e)
+                GLib.idle_add(self.upd_checked, res, err)
+            threading.Thread(target=work, daemon=True).start()
+
+        def upd_checked(self, items, err):
+            self.upd_checking = False
+            if err:
+                self.say(1, err)
+            else:
+                self.upd_items, self.upd_checked_once = items, True
+                self.say(0, "A lista frissítve.")
+            self.upd_render()
+            return False
+
+        def upd_sel(self):
+            model, paths = self.upd_tv.get_selection().get_selected_rows()
+            return [{"name": model[p][0], "sha": model[p][5]} for p in paths]
+
+        def upd_pending(self):
+            return [{"name": i["name"], "sha": i["sha"]} for i in getattr(self, "upd_cls", []) if i["pending"]]
+
+        def upd_names(self, items):
+            return "\n".join(f"  {i['name']}" for i in items[:15]) + (f"\n  … és még {len(items) - 15}" if len(items) > 15 else "")
+
+        def upd_run(self, items, what):
+            if not items:
+                self.say(1, "Nincs kiválasztott vagy függőben lévő frissítés.")
+                return
+            if self.confirm(f"{what} root jogokkal lefut ({len(items)} db):\n\n{self.upd_names(items)}\n\n"
+                            "Csak akkor folytasd, ha megbízol a tároló tartalmában."):
+                self.run_task([("upd_run", {"items": items})], self.upd_after)
+
+        def upd_run_pending(self, *_):
+            self.upd_run(self.upd_pending(), "A függőben lévő frissítések")
+
+        def upd_run_selected(self, *_):
+            self.upd_run(self.upd_sel(), "A kijelölt frissítések")
+
+        def upd_mark_selected(self, *_):
+            items = self.upd_sel()
+            if not items:
+                self.say(1, "Jelölj ki legalább egy frissítést a listában.")
+                return
+            if self.confirm(f"Megjelölöd elvégzettnek, futtatás nélkül ({len(items)} db)?\n\n{self.upd_names(items)}"):
+                self.run_task([("upd_mark", {"items": items})], self.upd_after)
+
+        def upd_after(self, rc, msg, data):
+            self.upd_render()
+
         # ------------------------------------------------ Bejelentkező ablak
         def page_login(self):
             b = self.mk_page("Bejelentkező ablak beállítása",
@@ -8573,6 +8933,8 @@ def main():
         if len(a) != 2:
             sys.exit(f"Használat: {APP_NAME} --vpn-user FELHASZNÁLÓ")
         sys.exit(vpn_user_main(a[1]) if os.geteuid() == 0 else run_elevated(["--vpn-user", a[1]]))
+    if a[:1] == ["--run-updates"]:
+        sys.exit(updates_cli_main() if os.geteuid() == 0 else run_elevated(["--run-updates"]))
     me = os.path.realpath(__file__)
     if os.geteuid() == 0:
         rc = install_main(me)
