@@ -469,7 +469,7 @@ def op_login(r):
 PKG_WHITELIST = {"chrony", "nextcloud-desktop", "wireguard-tools", "samba", "cups", "system-config-printer",
                  "xfce4-settings", "veyon-service", "veyon-configurator",
                  "xfce4-screensaver", "light-locker", "light-locker-settings", "tcplay", "age",
-                 "rclone", "fuse3", "xdg-utils", "timekpr-next", "dnsmasq-base", "nftables", "cron", "libnotify-bin"}
+                 "rclone", "fuse3", "xdg-utils", "timekpr-next", "dnsmasq-base", "nftables", "cron", "libnotify-bin", "gpg"}
 
 
 def op_pkg(r):
@@ -3762,7 +3762,8 @@ def tm_tpl_parse(tpl):
 # ---------------------------------------------------------------- UPDATE modul (GitHub "update" mappa)
 # A tároló "update" mappájában lévő *.sh scriptek nevük szerinti sorrendben, root jogokkal futnak le.
 # Minden script csak egyszer: a célgépen a végrehajtott scriptek neve és verziója (git blob SHA) a
-# UPD_STATE fájlban van nyilvántartva. Módosult script (azonos név, más tartalom) újra függőben lesz.
+# UPD_STATE fájlban van nyilvántartva. Minden script mellett kell egy GPG leválasztott aláírás
+# (NÉV.sh.sig), amelyet a fent rögzített kulcs (UPD_FPR) készített; aláírás nélkül vagy hibás aláírással semmi nem fut. Módosult script (azonos név, más tartalom) újra függőben lesz.
 UPD_DIR_NAME = "update"          # a GitHub-tároló mappája (a UPDATE_URL tárolójában, ugyanazon az ágon)
 # ha ide teljes GitHub-linket írtak (…/tree/ÁG/update), abból csak a mappa neve marad
 UPD_DIR_NAME = re.sub(r"^https?://github\.com/[^/]+/[^/]+/tree/[^/]+/", "", UPD_DIR_NAME).strip("/")
@@ -3778,6 +3779,59 @@ UPD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.sh$")
 UPD_MAX_FILE = 1_000_000
 UPD_MAX_FILES = 200
 UPD_TIMEOUT = 1800               # egy script legfeljebb ennyi másodpercig futhat
+UPD_FPR = "3ABD611F9C1787CD41A5629EA7B0EC3A32538630"      # Major Szabolcs <majorsza@gmail.com>
+UPD_PUBKEY = """-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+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
+BkY=
+=hMkj
+-----END PGP PUBLIC KEY BLOCK-----"""
 UPD_TITLE = APP_NAME.split("-")[0].title() + " UPDATE"
 
 
@@ -3812,13 +3866,17 @@ def upd_list(cache_path=None):
         raise RuntimeError(f"Nem érhető el a GitHub: {e}")
     if not isinstance(listing, list):
         raise RuntimeError("Váratlan válasz a GitHubtól: az update nem mappa.")
-    items = []
+    items, sigs = [], set()
     for it in listing:
         if not isinstance(it, dict) or it.get("type") != "file":
             continue
         name, sha = str(it.get("name", "")), str(it.get("sha", ""))
-        if UPD_NAME_RE.match(name) and re.fullmatch(r"[0-9a-f]{40}", sha):
+        if name.endswith(".sig") and UPD_NAME_RE.match(name[:-4]):
+            sigs.add(name[:-4])
+        elif UPD_NAME_RE.match(name) and re.fullmatch(r"[0-9a-f]{40}", sha):
             items.append({"name": name, "sha": sha, "size": int(it.get("size") or 0)})
+    for it in items:
+        it["sig"] = it["name"] in sigs
     items.sort(key=lambda x: x["name"])
     if len(items) > UPD_MAX_FILES:
         raise RuntimeError(f"Túl sok frissítés-script az update mappában (több mint {UPD_MAX_FILES}).")
@@ -3854,13 +3912,15 @@ def upd_classify(items, st):
         a = st["applied"].get(it["name"])
         if a and a.get("sha") == it["sha"]:
             status = "done"
+        elif not it.get("sig"):
+            status = "nosig"
         elif a:
             status = "changed"
         elif it["name"] in st["failed"]:
             status = "failed"
         else:
             status = "new"
-        out.append(dict(it, status=status, pending=status != "done",
+        out.append(dict(it, status=status, pending=status not in ("done", "nosig"),
                         when=(a or st["failed"].get(it["name"]) or {}).get("when", "")))
     return out
 
@@ -3870,7 +3930,7 @@ def upd_git_sha(data):
 
 
 def upd_fetch(name):
-    if not UPD_NAME_RE.match(name):
+    if not UPD_NAME_RE.match(name[:-4] if name.endswith(".sig") else name):
         raise RuntimeError(f"Érvénytelen fájlnév: {name}")
     url = UPD_RAW + urllib.parse.quote(name)
     parts = urllib.parse.urlsplit(url)
@@ -3882,6 +3942,32 @@ def upd_fetch(name):
     if len(data) > UPD_MAX_FILE:
         raise RuntimeError(f"{name}: gyanúsan nagy fájl, nem fogadom el.")
     return data
+
+
+def upd_gpg_verify(data, sig, tmp):
+    """A script GPG-aláírásának ellenőrzése a beépített kulccsal; hibánál RuntimeError."""
+    if not shutil.which("gpg"):
+        raise RuntimeError("Az aláírás ellenőrzéséhez a gpg csomag kell.")
+    home = os.path.join(tmp, "gnupg")
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    kf, df, sf = (os.path.join(tmp, n) for n in ("key.asc", "data.sh", "data.sh.sig"))
+    for p, b in ((kf, UPD_PUBKEY.encode()), (df, data), (sf, sig)):
+        with open(p, "wb") as f:
+            f.write(b)
+    base = ["gpg", "--homedir", home, "--batch", "--no-tty", "--status-fd", "1"]
+    imp = subprocess.run(base + ["--import", kf], capture_output=True, text=True)
+    if imp.returncode != 0:
+        raise RuntimeError("A beépített GPG-kulcs nem importálható.")
+    res = subprocess.run(base + ["--verify", sf, df], capture_output=True, text=True)
+    good = valid = False
+    for line in res.stdout.splitlines():
+        p = line.split()
+        if line.startswith("[GNUPG:] GOODSIG"):
+            good = True
+        elif line.startswith("[GNUPG:] VALIDSIG") and len(p) >= 12:
+            valid = valid or UPD_FPR in (p[2].upper(), p[-1].upper())
+    if res.returncode != 0 or not (good and valid):
+        raise RuntimeError("Érvénytelen vagy nem a megbízott kulccsal készült aláírás.")
 
 
 def upd_save(st):
@@ -3904,6 +3990,9 @@ def upd_run_items(items, say):
     except OSError:
         raise RuntimeError("Már fut egy másik frissítés.")
     done = 0
+    if not shutil.which("gpg"):
+        say("A gpg csomag telepítése az aláírás-ellenőrzéshez…")
+        op_pkg({"action": "install", "pkgs": ["gpg"]})
     with tempfile.TemporaryDirectory(prefix="upd-") as tmp:
         os.chmod(tmp, 0o700)
         for it in items:
@@ -3916,6 +4005,15 @@ def upd_run_items(items, say):
                 raise RuntimeError(f"{name}: a GitHubon közben megváltozott a tartalom. Keress újra frissítést.")
             if b"\0" in data or not data.strip():
                 raise RuntimeError(f"{name}: nem szöveges vagy üres script.")
+            try:
+                sig = upd_fetch(name + ".sig")
+            except (urllib.error.URLError, OSError):
+                raise RuntimeError(f"{name}: nincs hozzá aláírás ({name}.sig), nem futtatom.")
+            try:
+                upd_gpg_verify(data, sig, tmp)
+            except RuntimeError as e:
+                raise RuntimeError(f"{name}: {e} A script nem futott le.")
+            say(f"{name}: a GPG-aláírás rendben ({UPD_FPR[-16:]}).")
             path = os.path.join(tmp, name)
             with open(path, "wb") as f:
                 f.write(data)
@@ -3977,7 +4075,11 @@ def op_upd_mark(r):
 def updates_cli_main():
     """--run-updates: a függőben lévő frissítések végrehajtása felület nélkül (pl. az Időzítőből, rendszerszinten)."""
     try:
-        pend = [i for i in upd_classify(upd_list(), upd_state()) if i["pending"]]
+        cls = upd_classify(upd_list(), upd_state())
+        for i in cls:
+            if i["status"] == "nosig":
+                print(f"Kihagyva (nincs aláírás): {i['name']}")
+        pend = [i for i in cls if i["pending"]]
         if not pend:
             print("Nincs függőben lévő frissítés.")
             return 0
@@ -7522,7 +7624,8 @@ def gui_main(helper=None, run=True):
 
         # ------------------------------------------------ UPDATE modul
         UPD_STATUS_TXT = {"done": "Megvan", "new": "Új, függőben", "changed": "Módosult, függőben",
-                          "failed": "Korábban hibás, függőben"}
+                          "failed": "Korábban hibás, függőben",
+                          "nosig": "Nincs aláírás, nem futtatható"}
 
         def page_upd_scripts(self):
             b = self.mk_page(UPD_TITLE,
@@ -7539,6 +7642,15 @@ def gui_main(helper=None, run=True):
                 "verzióját, ezért egy script csak egyszer fut le. Ha egy már lefutott script tartalma a GitHubon megváltozik, "
                 "újra függőben lesz, ezért a scriptek legyenek újrafuttatás-biztosak. Hibánál a futás megáll, és a hibás "
                 "script a következő alkalommal újra próbálkozik."), False, False, 0)
+            b.pack_start(self.lab(
+                "Aláírás: minden scripthez kell egy GPG leválasztott aláírás ugyanabban a mappában (NÉV.sh.sig, készítése: "
+                "gpg --detach-sign NÉV.sh). A program csak azt a scriptet futtatja, amelyet a beépített "
+                f"kulcs írt alá (ujjlenyomat: {' '.join(UPD_FPR[i:i + 4] for i in range(0, 40, 4))}); aláírás nélkül "
+                "vagy hibás aláírással semmi nem fut."), False, False, 0)
+            self.pkg_row(b, "GPG (aláírás-ellenőrzés)",
+                         "A scriptek aláírását ellenőrző program a Debian-tárolóból; a futtatás előtt magától is települ.", "gpg",
+                         [("pkg", {"action": "install", "pkgs": ["gpg"]})],
+                         [("pkg", {"action": "remove", "pkgs": ["gpg"]})])
             self.upd_info = self.lab("")
             b.pack_start(self.upd_info, False, False, 0)
             self.upd_items, self.upd_checked_once, self.upd_checking = [], False, False
@@ -7577,7 +7689,9 @@ def gui_main(helper=None, run=True):
             if not self.upd_checked_once:
                 self.upd_info.set_text("A lista még nincs lekérve.")
             else:
-                self.upd_info.set_text(f"{len(self.upd_cls)} frissítés a tárolóban, ebből {pend} függőben.")
+                nos = sum(1 for i in self.upd_cls if i["status"] == "nosig")
+                self.upd_info.set_text(f"{len(self.upd_cls)} frissítés a tárolóban, ebből {pend} függőben"
+                                       + (f", {nos} aláírás nélkül (nem futtatható)." if nos else "."))
 
         def upd_check(self):
             if self.upd_checking:
@@ -7618,8 +7732,8 @@ def gui_main(helper=None, run=True):
             if not items:
                 self.say(1, "Nincs kiválasztott vagy függőben lévő frissítés.")
                 return
-            if self.confirm(f"{what} root jogokkal lefut ({len(items)} db):\n\n{self.upd_names(items)}\n\n"
-                            "Csak akkor folytasd, ha megbízol a tároló tartalmában."):
+            if self.confirm(f"{what} root jogokkal lefut ({len(items)} db), előtte a GPG-aláírásuk ellenőrzése megtörténik:"
+                            f"\n\n{self.upd_names(items)}"):
                 self.run_task([("upd_run", {"items": items})], self.upd_after)
 
         def upd_run_pending(self, *_):
