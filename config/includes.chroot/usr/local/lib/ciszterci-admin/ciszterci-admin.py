@@ -6,6 +6,7 @@ Első indításkor (python3 ciszterci-admin.py) telepíti, amire szüksége van,
 A jogosultságot pkexec adja: egyetlen hitelesítés után egy szűk műveletkészletű root segéd
 dolgozik (nem tetszőleges parancsokat futtat). Eltávolítás: ciszterci-admin --uninstall
 """
+import copy
 import sys, os, json, re, shlex, subprocess, shutil, hashlib, time, threading, urllib.request, datetime
 import base64, ipaddress, pwd, grp
 
@@ -468,7 +469,7 @@ def op_login(r):
 PKG_WHITELIST = {"chrony", "nextcloud-desktop", "wireguard-tools", "samba", "cups", "system-config-printer",
                  "xfce4-settings", "veyon-service", "veyon-configurator",
                  "xfce4-screensaver", "light-locker", "light-locker-settings", "tcplay", "age",
-                 "rclone", "fuse3", "xdg-utils"}
+                 "rclone", "fuse3", "xdg-utils", "timekpr-next", "dnsmasq-base", "nftables"}
 
 
 def op_pkg(r):
@@ -2986,6 +2987,347 @@ def gd_logout(mp):
     return "Kijelentkeztél: a Google-fiók hozzáférési kulcsa törölve lett erről a gépről."
 
 
+# ------------------------------------------------------------ szülői felügyelet (időkorlát + webszűrés)
+PC_POLICY = f"/etc/{APP_NAME}/parental.json"                 # a szabályok (jelszót nem tartalmaz)
+PC_DIR = f"/etc/{APP_NAME}/parental"
+PC_APPLIED = f"/var/lib/{APP_NAME}-parental.json"            # az utoljára alkalmazott felhasználók (visszaállításhoz)
+PC_UNIT = f"{APP_NAME}-parental-dns.service"
+PC_TABLE = "parental_filter"
+PC_PORT = 5353
+PC_PROVIDERS = {
+    "cleanbrowsing": ("CleanBrowsing Family: felnőtt tartalom, proxy/VPN-oldalak tiltása, SafeSearch kényszerítése",
+                      ["185.228.168.168", "185.228.169.168"]),
+    "cloudflare": ("Cloudflare Families: kártevők és felnőtt tartalom tiltása", ["1.1.1.3", "1.0.0.3"]),
+    "opendns": ("OpenDNS FamilyShield: felnőtt tartalom tiltása", ["208.67.222.123", "208.67.220.123"]),
+}
+# nyilvános DNS/DoH-szolgáltatók, amelyekhez a szűrt felhasználó nem kapcsolódhat (a szűrés megkerülése ellen)
+PC_DOH4 = ["1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "8.8.8.8", "8.8.4.4", "9.9.9.9",
+           "9.9.9.10", "149.112.112.112", "149.112.112.10", "208.67.222.222", "208.67.220.220", "208.67.222.123",
+           "208.67.220.123", "94.140.14.14", "94.140.15.15", "185.228.168.9", "185.228.169.9", "185.228.168.168",
+           "185.228.169.168", "76.76.2.0", "76.76.10.0", "45.90.28.0", "45.90.30.0", "64.6.64.6", "64.6.65.6",
+           "8.26.56.26", "8.20.247.20", "156.154.70.1", "156.154.71.1"]
+PC_DOH6 = ["2606:4700:4700::1111", "2606:4700:4700::1001", "2606:4700:4700::1113", "2606:4700:4700::1003",
+           "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9"]
+PC_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+PC_DOH_JSON = {
+    "/etc/firefox/policies/policies.json": '{"policies": {"DNSOverHTTPS": {"Enabled": false, "Locked": true}}}\n',
+    "/etc/chromium/policies/managed/parental-doh.json": '{"DnsOverHttpsMode": "off"}\n',
+    "/etc/opt/chrome/policies/managed/parental-doh.json": '{"DnsOverHttpsMode": "off"}\n',
+}
+
+
+def pc_read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def pc_write_json(path, data, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def pc_regular_users():
+    return {u.pw_name: u.pw_uid for u in pwd.getpwall() if US_UID_MIN <= u.pw_uid < US_UID_MAX}
+
+
+def pc_members(kind, name):
+    """Egy profil érintett (valódi) felhasználói."""
+    users = pc_regular_users()
+    if kind == "user":
+        return [name] if name in users else []
+    try:
+        g = grp.getgrnam(name)
+    except KeyError:
+        return []
+    out = {m for m in g.gr_mem if m in users}
+    out |= {n for n, _uid in users.items() if pwd.getpwnam(n).pw_gid == g.gr_gid}
+    return sorted(out)
+
+
+def pc_effective(policy):
+    """Felhasználónként a hatályos profil: a csoportprofilt a felhasználói profil felülírja."""
+    eff = {}
+    for e in sorted(policy.get("profiles", []), key=lambda e: 0 if e["kind"] == "group" else 1):
+        for u in pc_members(e["kind"], e["name"]):
+            eff[u] = e
+    return eff
+
+
+def pc_default_time():
+    days = {str(d): {"on": True, "min": 120 if d <= 5 else 180} for d in range(1, 8)}
+    return {"enabled": True, "days": days,
+            "window": {"work": {"on": False, "from": 7, "to": 21}, "weekend": {"on": False, "from": 8, "to": 22}}}
+
+
+def pc_clean_policy(p):
+    if not isinstance(p, dict):
+        raise RuntimeError("Hibás szabályfájl.")
+    flt = p.get("filter") if isinstance(p.get("filter"), dict) else {}
+    prov = flt.get("provider", "cleanbrowsing")
+    if prov not in PC_PROVIDERS:
+        raise RuntimeError("Ismeretlen szűrőszolgáltatás.")
+    block, seen_d = [], set()
+    for d in flt.get("block", []) or []:
+        d = str(d).strip().lower().lstrip(".")
+        if d.startswith("www."):
+            d = d[4:]
+        if not d:
+            continue
+        if not PC_DOMAIN_RE.match(d):
+            raise RuntimeError(f"Érvénytelen tartománynév a tiltólistában: {d[:60]}")
+        if d not in seen_d:
+            seen_d.add(d)
+            block.append(d)
+    if len(block) > 1000:
+        raise RuntimeError("A tiltólista legfeljebb 1000 tételes lehet.")
+    profiles, seen = [], set()
+    for e in p.get("profiles", []) or []:
+        kind, name = e.get("kind"), e.get("name")
+        if kind not in ("user", "group") or not isinstance(name, str) or not US_ANY_NAME_RE.match(name):
+            raise RuntimeError("Hibás profil.")
+        if (kind, name) in seen:
+            raise RuntimeError(f"Ez a profil már létezik: {name}")
+        seen.add((kind, name))
+        if kind == "user":
+            if name not in pc_regular_users():
+                raise RuntimeError(f"Nincs ilyen (nem rendszer-) felhasználó: {name}")
+        else:
+            try:
+                grp.getgrnam(name)
+            except KeyError:
+                raise RuntimeError(f"Nincs ilyen csoport: {name}")
+        t = e.get("time") if isinstance(e.get("time"), dict) else {}
+        time_ok = {"enabled": bool(t.get("enabled")), "days": {}, "window": {}}
+        for d in range(1, 8):
+            dd = (t.get("days") or {}).get(str(d)) or {}
+            try:
+                mins = int(dd.get("min", 120))
+            except (TypeError, ValueError):
+                raise RuntimeError("Hibás időkorlát.")
+            if not 5 <= mins <= 1440:
+                raise RuntimeError("Az időkorlát napi 5 perc és 24 óra között lehet.")
+            time_ok["days"][str(d)] = {"on": bool(dd.get("on", True)), "min": mins}
+        for key in ("work", "weekend"):
+            w = (t.get("window") or {}).get(key) or {}
+            try:
+                fr, to = int(w.get("from", 0)), int(w.get("to", 24))
+            except (TypeError, ValueError):
+                raise RuntimeError("Hibás időszak.")
+            if bool(w.get("on")) and not (0 <= fr <= 23 and 1 <= to <= 24 and fr < to):
+                raise RuntimeError("A használható időszak kezdete előbb legyen, mint a vége (0–24 óra).")
+            time_ok["window"][key] = {"on": bool(w.get("on")), "from": fr, "to": to}
+        if time_ok["enabled"] and not any(v["on"] for v in time_ok["days"].values()):
+            raise RuntimeError(f"A(z) {name} profilnál legalább egy napot engedélyezni kell.")
+        profiles.append({"kind": kind, "name": name, "time": time_ok, "filter": bool(e.get("filter"))})
+    return {"version": 1, "filter": {"provider": prov, "block": block}, "profiles": profiles}
+
+
+def pc_hours(window, day):
+    """A timekpr "engedélyezett órák" listája az adott napra (1 = hétfő … 7 = vasárnap)."""
+    w = window["work" if day <= 5 else "weekend"]
+    fr, to = (w["from"], w["to"]) if w["on"] else (0, 24)
+    return ";".join(str(h) for h in range(fr, to))
+
+
+def pc_apply_time(ta, user, t):
+    """Időkorlát beállítása egy felhasználónak; t=None vagy kikapcsolt: korlátozás nélküli állapot."""
+    if not t or not t["enabled"]:
+        t = {"days": {str(d): {"on": True, "min": 1440} for d in range(1, 8)},
+             "window": {"work": {"on": False, "from": 0, "to": 24}, "weekend": {"on": False, "from": 0, "to": 24}}}
+    days = [d for d in range(1, 8) if t["days"][str(d)]["on"]]
+    hrun([ta, "--setalloweddays", user, ";".join(str(d) for d in days)])
+    hrun([ta, "--settimelimits", user, ";".join(str(t["days"][str(d)]["min"] * 60) for d in days)])
+    hours = {d: pc_hours(t["window"], d) for d in range(1, 8)}
+    if len(set(hours.values())) == 1:
+        hrun([ta, "--setallowedhours", user, "ALL", hours[1]])
+    else:
+        for d in range(1, 8):
+            hrun([ta, "--setallowedhours", user, str(d), hours[d]])
+    hrun([ta, "--setlockouttype", user, "terminate"])
+    hrun([ta, "--settrackinactive", user, "false"])
+
+
+def pc_dnsmasq_conf(provider, block):
+    ipv6 = os.path.exists("/proc/net/if_inet6") and "00000000000000000000000000000001" in open("/proc/net/if_inet6").read()
+    lines = ["# A(z) " + APP_NAME + " szülői felügyelete hozta létre, kézzel ne szerkeszd.",
+             f"port={PC_PORT}", "listen-address=127.0.0.1" + (",::1" if ipv6 else ""), "bind-interfaces",
+             "no-resolv", "no-hosts", "no-poll", "domain-needed", "bogus-priv", "cache-size=2000"]
+    lines += [f"server={ip}" for ip in PC_PROVIDERS[provider][1]]
+    lines += ["# a böngészők automatikus (DoH) átállásának tiltása",
+              "address=/use-application-dns.net/", "address=/mask.icloud.com/", "address=/mask-h2.icloud.com/"]
+    for d in block:
+        lines += [f"address=/{d}/0.0.0.0", f"address=/{d}/::"]
+    return "\n".join(lines) + "\n"
+
+
+def pc_nft_rules(uids):
+    s = "{ " + ", ".join(str(u) for u in sorted(uids)) + " }"
+    return (f"table inet {PC_TABLE}\ndelete table inet {PC_TABLE}\ntable inet {PC_TABLE} {{\n"
+            f"    set doh4 {{\n        type ipv4_addr\n        elements = {{ {', '.join(PC_DOH4)} }}\n    }}\n"
+            f"    set doh6 {{\n        type ipv6_addr\n        elements = {{ {', '.join(PC_DOH6)} }}\n    }}\n"
+            f"    chain dns_redirect {{\n        type nat hook output priority -100; policy accept;\n"
+            f"        meta skuid {s} udp dport 53 redirect to :{PC_PORT}\n"
+            f"        meta skuid {s} tcp dport 53 redirect to :{PC_PORT}\n    }}\n"
+            f"    chain deny_bypass {{\n        type filter hook output priority 0; policy accept;\n"
+            f"        meta skuid {s} tcp dport 853 reject\n        meta skuid {s} udp dport 853 reject\n"
+            f"        meta skuid {s} ip daddr @doh4 tcp dport 443 reject\n"
+            f"        meta skuid {s} ip daddr @doh4 udp dport 443 reject\n"
+            f"        meta skuid {s} ip6 daddr @doh6 tcp dport 443 reject\n"
+            f"        meta skuid {s} ip6 daddr @doh6 udp dport 443 reject\n    }}\n}}\n")
+
+
+def pc_unit_text(nft, dnsmasq):
+    return (f"[Unit]\nDescription=Szülői felügyelet: szűrt DNS ({APP_NAME})\nAfter=network.target\n\n[Service]\n"
+            f"ExecStartPre={nft} -f {PC_DIR}/rules.nft\nExecStart={dnsmasq} --keep-in-foreground --conf-file={PC_DIR}/dnsmasq.conf\n"
+            f"ExecStopPost=-{nft} delete table inet {PC_TABLE}\nRestart=on-failure\nRestartSec=3\n\n"
+            "[Install]\nWantedBy=multi-user.target\n")
+
+
+def pc_doh_policies(on):
+    for path, text in PC_DOH_JSON.items():
+        try:
+            cur = open(path, encoding="utf-8").read() if os.path.exists(path) else None
+        except OSError:
+            cur = None
+        if on:
+            if cur is None:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.chmod(path, 0o644)
+            elif cur != text:
+                hlog(f"Megjegyzés: a(z) {path} már létezik (nem a programé), nem módosítom.")
+        elif cur == text:
+            os.remove(path)
+
+
+def pc_apply_filter(uids, provider, block):
+    unit = f"/etc/systemd/system/{PC_UNIT}"
+    if not uids:
+        hrun(["systemctl", "disable", "--now", PC_UNIT], check=False)
+        nft = sbin_which("nft")
+        if nft:
+            hrun([nft, "delete", "table", "inet", PC_TABLE], check=False)
+        for f in (unit, f"{PC_DIR}/rules.nft", f"{PC_DIR}/dnsmasq.conf"):
+            if os.path.exists(f):
+                os.remove(f)
+        pc_doh_policies(False)
+        hrun(["systemctl", "daemon-reload"], check=False)
+        return
+    nft, dnsmasq = sbin_which("nft"), sbin_which("dnsmasq")
+    if not nft or not dnsmasq:
+        raise RuntimeError("A webszűrés eszközei nincsenek telepítve (dnsmasq-base, nftables).")
+    os.makedirs(PC_DIR, mode=0o755, exist_ok=True)
+    conf, rules = f"{PC_DIR}/dnsmasq.conf", f"{PC_DIR}/rules.nft"
+    with open(conf, "w", encoding="utf-8") as f:
+        f.write(pc_dnsmasq_conf(provider, block))
+    with open(rules, "w", encoding="utf-8") as f:
+        f.write(pc_nft_rules(uids))
+    if hrun([dnsmasq, "--test", f"--conf-file={conf}"], check=False) != 0:
+        raise RuntimeError("A szűrő beállítása (dnsmasq) hibás, ezért nem kapcsolom be.")
+    if hrun([nft, "-c", "-f", rules], check=False) != 0:
+        raise RuntimeError("A szűrőszabályok (nftables) hibásak, ezért nem kapcsolom be.")
+    with open(unit, "w", encoding="utf-8") as f:
+        f.write(pc_unit_text(nft, dnsmasq))
+    pc_doh_policies(True)
+    hrun(["systemctl", "daemon-reload"])
+    hrun(["systemctl", "enable", PC_UNIT])
+    hrun(["systemctl", "restart", PC_UNIT])
+    if hrun(["systemctl", "is-active", "--quiet", PC_UNIT], check=False) != 0:
+        raise RuntimeError("A szűrő szolgáltatása nem indult el (részletek: journalctl -u " + PC_UNIT + ").")
+
+
+def pc_userinfo(user):
+    ta = shutil.which("timekpra")
+    if not ta:
+        return {}
+    p = subprocess.run([ta, "--userinfo", user], capture_output=True, text=True)
+    kv = {}
+    for line in p.stdout.splitlines():
+        k, _, v = line.partition(":")
+        if v.strip():
+            kv[k.strip()] = v.strip()
+    def num(key):
+        try:
+            return int(kv.get(key, ""))
+        except ValueError:
+            return None
+    return {"left": num("TIME_LEFT_DAY"), "spent": num("TIME_SPENT_DAY")}
+
+
+def pc_status_data(policy):
+    info = {u: pc_userinfo(u) for u in pc_effective(policy)} if shutil.which("timekpra") else {}
+    return {"policy": policy, "info": info}
+
+
+def op_pc_status(r):
+    policy = pc_clean_policy(pc_read_json(PC_POLICY, {"profiles": []}))
+    return "Állapot lekérdezve.", pc_status_data(policy)
+
+
+def op_pc_apply(r):
+    policy = pc_clean_policy(r.get("policy"))
+    eff = pc_effective(policy)
+    prev = pc_read_json(PC_APPLIED, {"users": []})
+    prev_users = [u for u in prev.get("users", []) if isinstance(u, str)]
+    need_time = any(e["time"]["enabled"] for e in eff.values()) or any(u not in eff for u in prev_users)
+    ta = shutil.which("timekpra")
+    errors = []
+    if need_time:
+        if not ta:
+            raise RuntimeError("Az időkorlát programja (timekpr-next) nincs telepítve.")
+        if hrun(["systemctl", "is-active", "--quiet", "timekpr.service"], check=False) != 0:
+            hrun(["systemctl", "enable", "--now", "timekpr.service"], check=False)
+            time.sleep(2)
+        users_now = pc_regular_users()
+        for u in sorted(set(eff) | set(prev_users)):
+            if u not in users_now:
+                continue
+            try:
+                pc_apply_time(ta, u, eff[u]["time"] if u in eff else None)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{u}: {str(e)[:80]}")
+    fuids = sorted({pwd.getpwnam(u).pw_uid for u, e in eff.items() if e["filter"]})
+    try:
+        pc_apply_filter(fuids, policy["filter"]["provider"], policy["filter"]["block"])
+    except Exception as e:  # noqa: BLE001
+        errors.append(str(e))
+    pc_write_json(PC_POLICY, policy)
+    pc_write_json(PC_APPLIED, {"users": sorted(eff)}, 0o600)
+    if errors:
+        raise RuntimeError("Részben sikerült: " + " | ".join(errors))
+    return f"A szülői felügyelet beállításai alkalmazva ({len(eff)} felhasználóra).", pc_status_data(policy)
+
+
+def pc_load_safe():
+    """A szabályfájl beolvasása root nélkül; a már nem létező felhasználók/csoportok profiljait kihagyja."""
+    raw = pc_read_json(PC_POLICY, {"profiles": []})
+    users = pc_regular_users()
+    keep = []
+    for e in raw.get("profiles", []) if isinstance(raw.get("profiles"), list) else []:
+        try:
+            if e.get("kind") == "user" and e.get("name") not in users:
+                continue
+            if e.get("kind") == "group":
+                grp.getgrnam(e.get("name"))
+            keep.append(e)
+        except (KeyError, AttributeError, TypeError):
+            continue
+    raw["profiles"] = keep
+    try:
+        return pc_clean_policy(raw)
+    except RuntimeError:
+        return {"version": 1, "filter": {"provider": "cleanbrowsing", "block": []}, "profiles": []}
+
+
 OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremove,
        "chrony": op_chrony, "chrony_ctl": op_chrony_ctl, "time": op_time,
        "wg_list": op_wg_list, "wg_save": op_wg_save, "wg_up": op_wg_up, "wg_down": op_wg_down,
@@ -3000,7 +3342,7 @@ OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremov
        "user_delete": op_user_delete,
        "self_update": op_self_update, "self_rollback": op_self_rollback,
        "tc_open": op_tc_open, "tc_close": op_tc_close, "tc_info": op_tc_info, "tc_create": op_tc_create,
-       "gd_prepare": op_gd_prepare}
+       "gd_prepare": op_gd_prepare, "pc_apply": op_pc_apply, "pc_status": op_pc_status}
 
 
 def helper_main():
@@ -3017,7 +3359,7 @@ def helper_main():
 
 
 VPN_OPS = ("wg_list", "wg_up", "wg_down")
-FRESH_AUTH_OPS = ("login", "self_update", "self_rollback")      # ezeknél a művelet mindig új hitelesítést kér (nem használja a már hitelesített segédet)
+FRESH_AUTH_OPS = ("login", "self_update", "self_rollback", "pc_apply")      # ezeknél a művelet mindig új hitelesítést kér (nem használja a már hitelesített segédet)
 
 
 def vpn_helper_main():
@@ -3329,6 +3671,12 @@ XP_SVG["crypto"] = ('<path d="M14 23 V16 A10 10 0 0 1 34 16 V23" fill="none" str
                     '<rect x="8" y="22" width="32" height="22" rx="3" fill="url(#y)" stroke="#a77c00" stroke-width="1.5"/>'
                     '<circle cx="24" cy="31" r="3.5" fill="#6b4a00"/><rect x="22.5" y="31" width="3" height="8" fill="#6b4a00"/>')
 XP_FALLBACK_ICON["crypto"] = "dialog-password"
+XP_SVG["parental"] = ('<circle cx="15" cy="14" r="6" fill="#f5c27a" stroke="#8a5f1d"/>'
+                     '<path d="M4 40 C4 26 26 26 26 40 Z" fill="url(#a)" stroke="#0b2a7a"/>'
+                     '<circle cx="34" cy="31" r="12" fill="#fff" stroke="#0b2a7a" stroke-width="2"/>'
+                     '<path d="M34 31 V23 M34 31 L40 34" stroke="#222" stroke-width="2.2" stroke-linecap="round"/>'
+                     '<circle cx="34" cy="31" r="1.6" fill="#222"/>')
+XP_FALLBACK_ICON["parental"] = "preferences-system-time"
 XP_CSS = """
 window.xp, window.xp.background, window.xp.dialog { background-color: #ECE9D8; background-image: none; color: #000000; }
 .xp box, .xp grid, .xp buttonbox, .xp .dialog-vbox, .xp .dialog-action-area { background-color: transparent; background-image: none; }
@@ -3500,6 +3848,8 @@ def gui_main(helper=None, run=True):
                  "Rendszergazdai eszközök, régi kernelek törlése és egyéb karbantartás."),
                 ("Csomagkezelő", self.page_pkg, "pkg",
                  "Programok keresése, telepítése, eltávolítása, rendszerfrissítés és takarítás (apt és Flatpak)."),
+                ("Szülői felügyelet", self.page_parental, "parental",
+                 "Napi gépidő-korlát és webes tartalomszűrés felhasználóknak és csoportoknak."),
                 ("Titkosítás", self.page_crypto, "crypto",
                  "Titkosított kötetek (tcplay), valamint fájlok és mappák titkosítása (age)."),
                 ("Tűzfal", self.page_firewall, "fw",
@@ -3523,6 +3873,7 @@ def gui_main(helper=None, run=True):
             self.sh_idx = [p[0] for p in pages].index("Mappamegosztás")
             self.pm_idx = [p[0] for p in pages].index("Csomagkezelő")
             self.us_idx = [p[0] for p in pages].index("Felhasználók")
+            self.pc_idx = [p[0] for p in pages].index("Szülői felügyelet")
             self.cloud_idx = [p[0] for p in pages].index("Felhő tárhely")
             self.pm_loaded, self.pm_seq = False, 0
             self.nav_hist, self.nav_pos = [-1], 0
@@ -3644,6 +3995,8 @@ def gui_main(helper=None, run=True):
                     self.us_on_show()
                 if idx == self.cloud_idx:
                     self.gd_refresh(info=True)
+                if idx == self.pc_idx:
+                    self.pc_on_show()
             self.b_back.set_sensitive(self.nav_pos > 0)
             self.b_fwd.set_sensitive(self.nav_pos < len(self.nav_hist) - 1)
             self.b_up.set_sensitive(idx >= 0)
@@ -3848,6 +4201,8 @@ def gui_main(helper=None, run=True):
                                       "első indításkor beépül a rendszerbe.")
             if hasattr(self, "up_inst"):
                 self.up_show_installed()
+            if hasattr(self, "pc_st_time"):
+                self.pc_refresh_labels()
             if hasattr(self, "gd_b_connect"):
                 self.gd_refresh()
             if hasattr(self, "cr_store"):
@@ -5661,6 +6016,385 @@ def gui_main(helper=None, run=True):
                     self.ag_show_key("Nyilvános kulcs", msg)
             self.run_local(lambda: age_pubkey(path), done)
 
+        # ------------------------------------------------------ Szülői felügyelet
+        PC_DAY_NAMES = ("Hétfő", "Kedd", "Szerda", "Csütörtök", "Péntek", "Szombat", "Vasárnap")
+        PC_DAY_SHORT = ("H", "K", "Sze", "Cs", "P", "Szo", "V")
+
+        def page_parental(self):
+            b = self.mk_page("Szülői felügyelet",
+                             "Napi gépidő-korlát és webes tartalomszűrés megadott felhasználóknak vagy csoportoknak. "
+                             "Ha lejár az idő, a felhasználót a rendszer kijelentkezteti.")
+            self.head(b, "Állapot")
+            self.pc_st_time = self.lab("")
+            self.pc_st_filter = self.lab("")
+            b.pack_start(self.pc_st_time, False, False, 0)
+            b.pack_start(self.pc_st_filter, False, False, 0)
+            self.pkg_row(b, "Időkorlát (timekpr-next)",
+                         "A gépidő mérését és a kijelentkeztetést végző program a Debian-tárolóból.", "timekpr-next",
+                         [("pkg", {"action": "install", "pkgs": ["timekpr-next"]})],
+                         [("pkg", {"action": "remove", "pkgs": ["timekpr-next"]})])
+            self.pkg_row(b, "Webszűrés eszközei (dnsmasq-base, nftables)",
+                         "A szűrt DNS-szolgáltatás és az átirányító szabályok programjai a Debian-tárolóból.",
+                         "dnsmasq-base", [("pkg", {"action": "install", "pkgs": ["dnsmasq-base", "nftables"]})],
+                         [("pkg", {"action": "remove", "pkgs": ["dnsmasq-base"]})])
+            self.head(b, "Profilok")
+            b.pack_start(self.lab("Egy profil egy felhasználóra vagy egy csoport minden tagjára vonatkozik. Ha egy felhasználó "
+                                  "csoportprofilba és saját profilba is tartozik, a saját profilja érvényes. Csoport tagjainak "
+                                  "változása után használd az „Alkalmazás újra” gombot."), False, False, 0)
+            self.pc_store = Gtk.ListStore(str, str, str, str, str, str)
+            self.pc_tv, sw = self.pm_list_view(self.pc_store, [
+                ("Név", 1, False, False, 1), ("Típus", 2, False, False, 2), ("Időkorlát", 3, False, True, None),
+                ("Webszűrés", 4, False, False, 4), ("Ma", 5, False, True, None)])
+            self.pc_tv.get_selection().connect("changed", lambda *_: self.pc_sens())
+            self.pc_tv.connect("row-activated", lambda *_: self.pc_edit())
+            b.pack_start(sw, True, True, 0)
+            self.pc_warn = self.lab("")
+            b.pack_start(self.pc_warn, False, False, 0)
+            bar = Gtk.Box(spacing=8)
+            self.pc_b_new = self.btn("Új profil…", self.pc_new)
+            self.pc_b_edit = self.btn("Szerkesztés…", self.pc_edit)
+            self.pc_b_del = self.btn("Törlés…", self.pc_delete)
+            self.pc_b_apply = self.btn("Alkalmazás újra", lambda *_: self.pc_apply(self.pc_policy))
+            self.pc_b_info = self.btn("Hátralévő idő lekérdezése", self.pc_query)
+            for w in (self.pc_b_new, self.pc_b_edit, self.pc_b_del, self.pc_b_apply, self.pc_b_info):
+                bar.pack_start(w, False, False, 0)
+            b.pack_start(bar, False, False, 0)
+            self.head(b, "Webszűrés beállításai (minden szűrt felhasználóra)")
+            self.pc_cb_prov = Gtk.ComboBoxText()
+            self.pc_prov_keys = list(PC_PROVIDERS)
+            for k in self.pc_prov_keys:
+                self.pc_cb_prov.append_text(PC_PROVIDERS[k][0])
+            frow = Gtk.Box(spacing=8)
+            frow.pack_start(Gtk.Label(label="Szűrőszolgáltatás:"), False, False, 0)
+            frow.pack_start(self.pc_cb_prov, True, True, 0)
+            b.pack_start(frow, False, False, 0)
+            b.pack_start(Gtk.Label(label="Mindig tiltott oldalak (soronként egy tartomány, pl. pelda.hu):", xalign=0),
+                         False, False, 0)
+            self.pc_tv_block = Gtk.TextView()
+            self.pc_tv_block.set_wrap_mode(Gtk.WrapMode.CHAR)
+            bs = Gtk.ScrolledWindow()
+            bs.get_style_context().add_class("xp-list")
+            bs.set_min_content_height(80)
+            bs.add(self.pc_tv_block)
+            b.pack_start(bs, False, False, 0)
+            b.pack_start(self.lab("A szűrés DNS-alapú: a szűrt felhasználó név-lekérdezései a kiválasztott családbarát szolgáltatón "
+                                  "és a fenti tiltólistán mennek át, a titkosított DNS (DoH/DoT) és a közismert nyilvános DNS-"
+                                  "szolgáltatók elérését pedig a rendszer megakadályozza. Ez a legtöbb nem kívánt oldalt kiszűri, "
+                                  "de nem hibátlan: VPN, Tor, IP-cím szerinti elérés vagy másik eszköz megkerülheti. Rendszergazdai "
+                                  "joggal rendelkező felhasználó ki tudja kapcsolni, ezért a felügyelt felhasználók ne legyenek "
+                                  "rendszergazdák."), False, False, 0)
+            self.pc_b_filter = self.btn("Webszűrés beállításainak mentése és alkalmazása", self.pc_save_filter)
+            b.pack_start(self.pc_b_filter, False, False, 0)
+            self.pc_policy = pc_load_safe()
+            self.pc_info = {}
+            self.pc_render()
+            self.pc_refresh_labels()
+            return b
+
+        # --- megjelenítés
+        def pc_fmt_min(self, m):
+            if m >= 1440:
+                return "korlátlan"
+            h, mm = divmod(m, 60)
+            return f"{h} ó {mm} p" if h and mm else (f"{h} ó" if h else f"{mm} p")
+
+        def pc_summary(self, t):
+            if not t["enabled"]:
+                return "nincs korlát"
+            days, parts, i = t["days"], [], 1
+            while i <= 7:
+                d, j = days[str(i)], i
+                while j < 7 and days[str(j + 1)] == d:
+                    j += 1
+                label = self.PC_DAY_SHORT[i - 1] if i == j else f"{self.PC_DAY_SHORT[i - 1]}–{self.PC_DAY_SHORT[j - 1]}"
+                parts.append(f"{label}: " + (self.pc_fmt_min(d["min"]) if d["on"] else "tiltva"))
+                i = j + 1
+            s = ", ".join(parts)
+            wins = []
+            for key, name in (("work", "H–P"), ("weekend", "Szo–V")):
+                w = t["window"][key]
+                if w["on"]:
+                    wins.append(f"{name} {w['from']}–{w['to']} óra között")
+            return s + ((" · " + ", ".join(wins)) if wins else "")
+
+        def pc_render(self):
+            sel = self.pc_selected_key()
+            self.pc_store.clear()
+            for e in self.pc_policy.get("profiles", []):
+                key = f"{e['kind']}:{e['name']}"
+                members = pc_members(e["kind"], e["name"])
+                if e["kind"] == "user":
+                    inf = self.pc_info.get(e["name"]) or {}
+                    st = f"még {self.pc_fmt_min(max(inf['left'], 0) // 60)}" if inf.get("left") is not None and e["time"]["enabled"] else "—"
+                else:
+                    lefts = [self.pc_info[m]["left"] for m in members if (self.pc_info.get(m) or {}).get("left") is not None]
+                    st = f"{len(members)} felhasználó" + (f", legkevesebb még {self.pc_fmt_min(max(min(lefts), 0) // 60)}" if lefts and e["time"]["enabled"] else "")
+                self.pc_store.append([key, e["name"], "felhasználó" if e["kind"] == "user" else "csoport",
+                                      self.pc_summary(e["time"]), "be" if e["filter"] else "ki", st])
+            if sel:
+                for row in self.pc_store:
+                    if row[0] == sel:
+                        self.pc_tv.get_selection().select_iter(row.iter)
+            flt = self.pc_policy.get("filter", {"provider": "cleanbrowsing", "block": []})
+            self.pc_cb_prov.set_active(self.pc_prov_keys.index(flt["provider"]) if flt["provider"] in self.pc_prov_keys else 0)
+            self.pc_tv_block.get_buffer().set_text("\n".join(flt.get("block", [])))
+            admins = set()
+            for gname in ("sudo", "adm"):
+                try:
+                    admins |= set(grp.getgrnam(gname).gr_mem)
+                except KeyError:
+                    pass
+            risky = sorted(u for u in pc_effective(self.pc_policy) if u in admins)
+            self.pc_warn.set_text(("⚠ Rendszergazdai joga van, ezért ki tudja kapcsolni a korlátokat: " + ", ".join(risky))
+                                  if risky else "")
+            self.pc_sens()
+
+        def pc_selected_key(self):
+            model, it = self.pc_tv.get_selection().get_selected()
+            return model[it][0] if it else None
+
+        def pc_sens(self):
+            k = self.pc_selected_key()
+            self.pc_b_edit.set_sensitive(bool(k))
+            self.pc_b_del.set_sensitive(bool(k))
+
+        def pc_refresh_labels(self):
+            t_ok = pkg_ok("timekpr-next")
+            t_act = gd_run(["systemctl", "is-active", "timekpr.service"], 10)[0] == 0
+            self.pc_st_time.set_text("⚠ Időkorlát: a timekpr-next nincs telepítve." if not t_ok else
+                                     ("● Időkorlát: a szolgáltatás fut." if t_act else
+                                      "○ Időkorlát: telepítve van, de a szolgáltatás nem fut (az első profil alkalmazásakor elindul)."))
+            tools = bool(sbin_which("nft") and sbin_which("dnsmasq"))
+            f_act = gd_run(["systemctl", "is-active", PC_UNIT], 10)[0] == 0
+            n = sum(1 for e in pc_effective(self.pc_policy).values() if e["filter"])
+            self.pc_st_filter.set_text("⚠ Webszűrés: a szükséges programok nincsenek telepítve." if not tools else
+                                       (f"● Webszűrés: aktív ({n} felhasználóra)." if f_act else
+                                        "○ Webszűrés: ki van kapcsolva (nincs szűrt profil)."))
+
+        # --- profilok
+        def pc_find(self, key):
+            for e in self.pc_policy.get("profiles", []):
+                if f"{e['kind']}:{e['name']}" == key:
+                    return e
+            return None
+
+        def pc_new(self, *_):
+            e = self.pc_profile_dialog(None)
+            if e:
+                pol = copy.deepcopy(self.pc_policy)
+                pol.setdefault("profiles", []).append(e)
+                self.pc_apply(pol)
+
+        def pc_edit(self, *_):
+            k = self.pc_selected_key()
+            cur = self.pc_find(k) if k else None
+            if not cur:
+                return
+            e = self.pc_profile_dialog(cur)
+            if e:
+                pol = copy.deepcopy(self.pc_policy)
+                pol["profiles"] = [e if (x["kind"], x["name"]) == (cur["kind"], cur["name"]) else x for x in pol["profiles"]]
+                self.pc_apply(pol)
+
+        def pc_delete(self, *_):
+            k = self.pc_selected_key()
+            cur = self.pc_find(k) if k else None
+            if cur and self.confirm(f"Törlöd a(z) {cur['name']} profilt?\n\nA hozzá tartozó korlátozások megszűnnek: a "
+                                    "felhasználó(k) újra korlátlanul használhatják a gépet."):
+                pol = copy.deepcopy(self.pc_policy)
+                pol["profiles"] = [x for x in pol["profiles"] if (x["kind"], x["name"]) != (cur["kind"], cur["name"])]
+                self.pc_apply(pol)
+
+        def pc_save_filter(self, *_):
+            buf = self.pc_tv_block.get_buffer()
+            lines = [x.strip() for x in buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).splitlines() if x.strip()]
+            pol = copy.deepcopy(self.pc_policy)
+            pol["filter"] = {"provider": self.pc_prov_keys[max(self.pc_cb_prov.get_active(), 0)], "block": lines}
+            self.pc_apply(pol)
+
+        def pc_apply(self, policy):
+            self.run_task([("pc_apply", {"policy": policy})], self.pc_done)
+
+        def pc_query(self, *_):
+            self.run_task([("pc_status", {})], self.pc_done)
+
+        def pc_done(self, rc, msg, data):
+            if rc == 0 and isinstance(data, dict):
+                self.pc_policy = data.get("policy", self.pc_policy)
+                self.pc_info = data.get("info", {})
+            else:
+                self.pc_policy = pc_load_safe()
+            self.pc_render()
+            self.pc_refresh_labels()
+
+        def pc_on_show(self):
+            self.pc_policy = pc_load_safe()
+            self.pc_render()
+            self.pc_refresh_labels()
+            p = getattr(self.h, "p", None)
+            if not self.pc_info and p is not None and p.poll() is None and shutil.which("timekpra"):
+                self.pc_query()
+
+        # --- szerkesztő ablak
+        def pc_profile_dialog(self, prof):
+            editing = prof is not None
+            d, area = self.xp_dialog("Profil szerkesztése" if editing else "Új profil", "parental",
+                                     "Az időkorlát és a webszűrés a mentés után azonnal érvénybe lép.", "Mentés")
+            d.set_default_size(640, -1)
+            top = Gtk.Grid(column_spacing=10, row_spacing=8)
+            top.set_border_width(16)
+            area.pack_start(top, False, False, 0)
+            used = {(x["kind"], x["name"]) for x in self.pc_policy.get("profiles", [])}
+            users = sorted(pc_regular_users())
+            groups = sorted(g.gr_name for g in grp.getgrall() if g.gr_gid >= US_UID_MIN or g.gr_name == "users")
+            rb_u = Gtk.RadioButton.new_with_label_from_widget(None, "Felhasználó")
+            rb_g = Gtk.RadioButton.new_with_label_from_widget(rb_u, "Csoport")
+            cb = Gtk.ComboBoxText()
+            if editing:
+                top.attach(Gtk.Label(label="Profil:", xalign=1), 0, 0, 1, 1)
+                top.attach(Gtk.Label(label=f"{'felhasználó' if prof['kind'] == 'user' else 'csoport'}: {prof['name']}", xalign=0),
+                           1, 0, 1, 1)
+            else:
+                kb = Gtk.Box(spacing=14)
+                kb.pack_start(rb_u, False, False, 0)
+                kb.pack_start(rb_g, False, False, 0)
+                top.attach(Gtk.Label(label="Kire vonatkozzon:", xalign=1), 0, 0, 1, 1)
+                top.attach(kb, 1, 0, 1, 1)
+                top.attach(Gtk.Label(label="Név:", xalign=1), 0, 1, 1, 1)
+                cb.set_hexpand(True)
+                top.attach(cb, 1, 1, 1, 1)
+
+                def fill(*_):
+                    cb.remove_all()
+                    kind = "user" if rb_u.get_active() else "group"
+                    for n in (users if kind == "user" else groups):
+                        if (kind, n) not in used:
+                            cb.append_text(n)
+                    cb.set_active(0)
+                rb_u.connect("toggled", fill)
+                fill()
+            T = copy.deepcopy(prof["time"]) if editing else pc_default_time()
+            nb = Gtk.Notebook()
+            nb.set_border_width(8)
+            area.pack_start(nb, True, True, 0)
+            # --- időkorlát fül
+            tv = Gtk.Box(orientation=V, spacing=8)
+            tv.set_border_width(10)
+            chk_t = Gtk.CheckButton(label="Időkorlát bekapcsolása")
+            chk_t.set_active(T["enabled"])
+            tv.pack_start(chk_t, False, False, 0)
+            tbody = Gtk.Box(orientation=V, spacing=8)
+            tv.pack_start(tbody, False, False, 0)
+
+            def spins(minutes):
+                sh = Gtk.SpinButton.new_with_range(0, 24, 1)
+                sm = Gtk.SpinButton.new_with_range(0, 55, 5)
+                sh.set_value(minutes // 60)
+                sm.set_value(minutes % 60)
+                return sh, sm
+            day_w = []
+            grid = Gtk.Grid(column_spacing=8, row_spacing=4)
+            tbody.pack_start(Gtk.Label(label="Napi gépidő (a felhasználó ennyit használhatja a gépet naponta):", xalign=0), False, False, 0)
+            tbody.pack_start(grid, False, False, 0)
+            for i in range(7):
+                dd = T["days"][str(i + 1)]
+                c = Gtk.CheckButton(label=self.PC_DAY_NAMES[i])
+                c.set_active(dd["on"])
+                sh, sm = spins(dd["min"])
+                grid.attach(c, 0, i, 1, 1)
+                grid.attach(sh, 1, i, 1, 1)
+                grid.attach(Gtk.Label(label="ó"), 2, i, 1, 1)
+                grid.attach(sm, 3, i, 1, 1)
+                grid.attach(Gtk.Label(label="p"), 4, i, 1, 1)
+                day_w.append((c, sh, sm))
+
+            def quick(label, idxs):
+                row = Gtk.Box(spacing=6)
+                sh, sm = spins(120)
+                row.pack_start(Gtk.Label(label=label), False, False, 0)
+                row.pack_start(sh, False, False, 0)
+                row.pack_start(Gtk.Label(label="ó"), False, False, 0)
+                row.pack_start(sm, False, False, 0)
+                row.pack_start(Gtk.Label(label="p"), False, False, 0)
+
+                def setall(*_):
+                    for i in idxs:
+                        day_w[i][0].set_active(True)
+                        day_w[i][1].set_value(sh.get_value())
+                        day_w[i][2].set_value(sm.get_value())
+                row.pack_start(self.btn("Beállítás a napokra", setall), False, False, 0)
+                return row
+            tbody.pack_start(quick("Munkanapok (H–P):", range(0, 5)), False, False, 0)
+            tbody.pack_start(quick("Hétvége (Szo–V):", range(5, 7)), False, False, 0)
+            tbody.pack_start(Gtk.Label(label="Használható időszak (nem kötelező; ezen kívül a felhasználót kijelentkezteti):", xalign=0),
+                             False, False, 0)
+            win_w = {}
+            for key, name in (("work", "Munkanapokon (H–P)"), ("weekend", "Hétvégén (Szo–V)")):
+                w = T["window"][key]
+                row = Gtk.Box(spacing=6)
+                c = Gtk.CheckButton(label=name)
+                c.set_active(w["on"])
+                f = Gtk.SpinButton.new_with_range(0, 23, 1)
+                f.set_value(w["from"])
+                t = Gtk.SpinButton.new_with_range(1, 24, 1)
+                t.set_value(w["to"])
+                for x in (c, Gtk.Label(label="ekkortól:"), f, Gtk.Label(label="óra  eddig:"), t, Gtk.Label(label="óra")):
+                    row.pack_start(x, False, False, 0)
+                tbody.pack_start(row, False, False, 0)
+                win_w[key] = (c, f, t)
+            chk_t.connect("toggled", lambda *_: tbody.set_sensitive(chk_t.get_active()))
+            tbody.set_sensitive(T["enabled"])
+            nb.append_page(tv, Gtk.Label(label="Időkorlát"))
+            # --- webszűrés fül
+            fv = Gtk.Box(orientation=V, spacing=8)
+            fv.set_border_width(10)
+            chk_f = Gtk.CheckButton(label="Webes tartalomszűrés bekapcsolása ennél a profilnál")
+            chk_f.set_active(bool(prof["filter"]) if editing else False)
+            fv.pack_start(chk_f, False, False, 0)
+            fv.pack_start(self.lab("A szűrt felhasználó csak a kiválasztott családbarát DNS-szolgáltatón és a tiltólistán keresztül érhet "
+                                   "el weboldalakat. A szolgáltatást és a tiltólistát az oldal alján, a „Webszűrés beállításai” "
+                                   "részben lehet megadni (minden szűrt felhasználóra közös)."), False, False, 0)
+            nb.append_page(fv, Gtk.Label(label="Webszűrés"))
+            err = Gtk.Label(xalign=0)
+            err.set_line_wrap(True)
+            err.set_margin_start(16)
+            err.set_margin_end(16)
+            area.pack_start(err, False, False, 4)
+            d.show_all()
+            while True:
+                if d.run() != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return None
+                msg = ""
+                if not editing and not cb.get_active_text():
+                    msg = "Nincs több kiválasztható név."
+                days = {}
+                for i, (c, sh, sm) in enumerate(day_w):
+                    mins = int(sh.get_value()) * 60 + int(sm.get_value())
+                    if chk_t.get_active() and c.get_active() and not 5 <= mins <= 1440:
+                        msg = f"{self.PC_DAY_NAMES[i]}: az idő 5 perc és 24 óra között lehet."
+                    days[str(i + 1)] = {"on": c.get_active(), "min": max(5, min(1440, mins))}
+                if not msg and chk_t.get_active() and not any(v["on"] for v in days.values()):
+                    msg = "Legalább egy napot engedélyezni kell."
+                window = {}
+                for key, (c, f, t) in win_w.items():
+                    fr, to = int(f.get_value()), int(t.get_value())
+                    if not msg and chk_t.get_active() and c.get_active() and fr >= to:
+                        msg = "A használható időszak kezdete előbb legyen, mint a vége."
+                    window[key] = {"on": c.get_active(), "from": fr, "to": to}
+                if msg:
+                    err.set_markup(f'<span foreground="#b91c1c">⚠ {msg}</span>')
+                    continue
+                break
+            if editing:
+                kind, name = prof["kind"], prof["name"]
+            else:
+                kind, name = ("user" if rb_u.get_active() else "group"), cb.get_active_text()
+            res = {"kind": kind, "name": name, "filter": chk_f.get_active(),
+                   "time": {"enabled": chk_t.get_active(), "days": days, "window": window}}
+            d.destroy()
+            return res
+
         # ------------------------------------------------ Bejelentkező ablak
         def page_login(self):
             b = self.mk_page("Bejelentkező ablak beállítása",
@@ -5860,7 +6594,7 @@ def gui_main(helper=None, run=True):
             ebox.set_border_width(8)
             ebox.pack_start(self.lab("Alapból az rclone közös azonosítóját használja a program, ami kisebb használatnál "
                                      "megfelel. Sokan egyszerre, vagy nagy forgalom esetén érdemes saját azonosítót "
-                                     "létrehozni a Google Cloud Console-ban (Drive API; https://console.cloud.google.com/apis/credentials), és ide beírni."),
+                                     "létrehozni a Google Cloud Console-ban (Drive API, asztali alkalmazás), és ide beírni."),
                             False, False, 0)
             self.gd_cid, self.gd_csec = Gtk.Entry(), Gtk.Entry()
             self.gd_cid.set_placeholder_text("Client ID")
