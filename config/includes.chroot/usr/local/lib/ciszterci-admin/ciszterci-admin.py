@@ -7631,22 +7631,6 @@ def gui_main(helper=None, run=True):
             b = self.mk_page(UPD_TITLE,
                              "A GitHub-tároló update mappájából letölti a frissítéseket (bash scripteket), és root jogokkal "
                              "lefuttatja azokat, amelyek ezen a gépen még nem futottak le.")
-            self.head(b, "Forrás és működés")
-            l = self.lab(f"Forrás: {UPD_WEB}")
-            l.set_selectable(True)
-            b.pack_start(l, False, False, 0)
-            b.pack_start(self.lab(
-                "Minden frissítés egy .sh script az update mappában (pl. 001-jogok.sh, 002-extra-program.sh). A scriptek "
-                "névsorrendben futnak, root jogokkal, felügyelet nélkül (apt-hez a DEBIAN_FRONTEND=noninteractive be van "
-                "állítva); a nulla kilépési kód jelenti a sikert. A gép nyilvántartja a végrehajtott scriptek nevét és "
-                "verzióját, ezért egy script csak egyszer fut le. Ha egy már lefutott script tartalma a GitHubon megváltozik, "
-                "újra függőben lesz, ezért a scriptek legyenek újrafuttatás-biztosak. Hibánál a futás megáll, és a hibás "
-                "script a következő alkalommal újra próbálkozik."), False, False, 0)
-            b.pack_start(self.lab(
-                "Aláírás: minden scripthez kell egy GPG leválasztott aláírás ugyanabban a mappában (NÉV.sh.sig, készítése: "
-                "gpg --detach-sign NÉV.sh). A program csak azt a scriptet futtatja, amelyet a beépített "
-                f"kulcs írt alá (ujjlenyomat: {' '.join(UPD_FPR[i:i + 4] for i in range(0, 40, 4))}); aláírás nélkül "
-                "vagy hibás aláírással semmi nem fut."), False, False, 0)
             self.pkg_row(b, "GPG (aláírás-ellenőrzés)",
                          "A scriptek aláírását ellenőrző program a Debian-tárolóból; a futtatás előtt magától is települ.", "gpg",
                          [("pkg", {"action": "install", "pkgs": ["gpg"]})],
