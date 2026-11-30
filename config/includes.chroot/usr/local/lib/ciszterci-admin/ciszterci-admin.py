@@ -469,7 +469,7 @@ def op_login(r):
 PKG_WHITELIST = {"chrony", "nextcloud-desktop", "wireguard-tools", "samba", "cups", "system-config-printer",
                  "xfce4-settings", "veyon-service", "veyon-configurator",
                  "xfce4-screensaver", "light-locker", "light-locker-settings", "tcplay", "age",
-                 "rclone", "fuse3", "xdg-utils", "timekpr-next", "dnsmasq-base", "nftables"}
+                 "rclone", "fuse3", "xdg-utils", "timekpr-next", "dnsmasq-base", "nftables", "cron", "libnotify-bin"}
 
 
 def op_pkg(r):
@@ -3328,6 +3328,437 @@ def pc_load_safe():
         return {"version": 1, "filter": {"provider": "cleanbrowsing", "block": []}, "profiles": []}
 
 
+# ------------------------------------------------------------ időzítő (cron)
+TM_SYS_FILE = f"/etc/cron.d/{APP_NAME}-timer"                  # a rendszerszintű feladatok (a program kezeli)
+TM_SCRIPT = f"{LIBDIR}/shutdown-timer.sh"                      # a kikapcsolás-sablon indítóscriptje
+TM_TPL_NAME = "Sablon: a gép automatikus kikapcsolása"
+TM_SYS_HEADER = [f"# A(z) {APP_TITLE} Időzítő oldala kezeli ezt a fájlt (a #@ kezdetű sorokat ne szerkeszd kézzel).",
+                 "SHELL=/bin/sh",
+                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+TM_SPECIALS = ("@reboot", "@hourly", "@daily", "@midnight", "@weekly", "@monthly", "@yearly", "@annually")
+TM_MONTHS = {n: i + 1 for i, n in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
+TM_WDAYS = {n: i for i, n in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))}
+TM_LIMITS = ((0, 59, {}), (0, 23, {}), (1, 31, {}), (1, 12, TM_MONTHS), (0, 7, TM_WDAYS))
+TM_FIELD_NAMES = ("perc", "óra", "a hónap napja", "hónap", "a hét napja")
+TM_FIELD_RE = re.compile(r"(\*|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)(?:/([0-9]{1,3}))?")
+TM_DAY_SHORT = ("H", "K", "Sze", "Cs", "P", "Szo", "V")
+TM_DAY_FULL = ("Hétfő", "Kedd", "Szerda", "Csütörtök", "Péntek", "Szombat", "Vasárnap")
+
+
+def tm_check_schedule(s):
+    """Egy cron-időzítés ellenőrzése (5 mező vagy @-os rövidítés); a rendezett alakot adja vissza."""
+    s = str(s or "").strip()
+    if s in TM_SPECIALS:
+        return s
+    f = s.split()
+    if len(f) != 5:
+        raise RuntimeError("Az időzítés öt mezőből áll (perc óra nap hónap hét-napja), vagy @-os rövidítés (pl. @reboot).")
+    for i, part in enumerate(f):
+        lo, hi, names = TM_LIMITS[i]
+        for item in part.split(","):
+            m = TM_FIELD_RE.fullmatch(item)
+            if not m:
+                raise RuntimeError(f"Hibás érték a(z) {TM_FIELD_NAMES[i]} mezőben: {item[:30]}")
+            base, step = m.groups()
+            if step is not None and int(step) < 1:
+                raise RuntimeError(f"Hibás lépésköz a(z) {TM_FIELD_NAMES[i]} mezőben.")
+            if base == "*":
+                continue
+            for v in base.split("-"):
+                n = int(v) if v.isdigit() else names.get(v.lower())
+                if n is None or not lo <= n <= hi:
+                    raise RuntimeError(f"A(z) {TM_FIELD_NAMES[i]} mező értéke {lo} és {hi} között lehet: {v[:20]}")
+    return " ".join(f)
+
+
+def tm_job_from_line(s, system):
+    if not s or s.startswith("#"):
+        return None
+    if s.startswith("@"):
+        parts = s.split(None, 1)
+        if parts[0] not in TM_SPECIALS or len(parts) < 2:
+            return None
+        sched, rest = parts[0], parts[1]
+    else:
+        parts = s.split(None, 5)
+        if len(parts) < 6:
+            return None
+        sched, rest = " ".join(parts[:5]), parts[5]
+        try:
+            tm_check_schedule(sched)
+        except RuntimeError:
+            return None
+    user = ""
+    if system:
+        up = rest.split(None, 1)
+        if len(up) < 2:
+            return None
+        user, rest = up
+    return {"schedule": sched, "user": user, "command": rest.strip().replace("\\%", "%")}
+
+
+def tm_parse(text, system):
+    """A crontab szövegéből (kezdősorok, feladatok); ami nem feladat, azt változatlanul megőrzi."""
+    pre, jobs, meta = [], [], {}
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("#@name "):
+            meta["name"] = s[7:].strip()
+            continue
+        if s.startswith("#@tpl "):
+            meta["tpl"] = s[6:].strip()
+            continue
+        enabled = True
+        if s.startswith("#@off "):
+            enabled, s = False, s[6:].strip()
+        job = tm_job_from_line(s, system)
+        if job:
+            job.update(enabled=enabled, name=meta.get("name", ""), tpl=meta.get("tpl", ""))
+            jobs.append(job)
+            meta = {}
+        else:
+            meta = {}
+            pre.append(raw.rstrip())
+    return pre, jobs
+
+
+def tm_render(pre, jobs, system):
+    out = list(pre)
+    for j in jobs:
+        out.append("")
+        if j.get("name"):
+            out.append("#@name " + j["name"])
+        if j.get("tpl"):
+            out.append("#@tpl " + j["tpl"])
+        line = j["schedule"] + ((" " + j["user"]) if system else "") + " " + j["command"].replace("%", "\\%")
+        out.append(line if j.get("enabled", True) else "#@off " + line)
+    return "\n".join(out).strip("\n") + "\n"
+
+
+def tm_scope(r):
+    scope = r.get("scope")
+    if scope == "system":
+        return "system", ""
+    if scope == "user":
+        u = str(r.get("user", ""))
+        if not US_ANY_NAME_RE.match(u):
+            raise RuntimeError("Hibás felhasználónév.")
+        try:
+            pw = pwd.getpwnam(u)
+        except KeyError:
+            raise RuntimeError(f"Nincs ilyen felhasználó: {u}")
+        if pw.pw_uid != 0 and not US_UID_MIN <= pw.pw_uid < US_UID_MAX:
+            raise RuntimeError("Rendszerfelhasználó időzítései itt nem szerkeszthetők.")
+        return "user", u
+    raise RuntimeError("Ismeretlen időzítési terület.")
+
+
+def tm_read(scope, user):
+    if scope == "system":
+        try:
+            with open(TM_SYS_FILE, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+    else:
+        try:
+            p = subprocess.run(["crontab", "-l", "-u", user], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            text = p.stdout if p.returncode == 0 else ""
+        except OSError:
+            text = ""
+    return tm_parse(text, scope == "system")
+
+
+def tm_write(scope, user, pre, jobs):
+    text = tm_render(pre, jobs, scope == "system")
+    if scope == "system":
+        put(TM_SYS_FILE, text, 0o644)
+    elif not pre and not jobs:
+        hrun(["crontab", "-r", "-u", user], check=False)
+    else:
+        hrun(["crontab", "-u", user, "-"], stdin_text=text.rstrip("\n"))
+
+
+def tm_read_me():
+    """A bejelentkezett felhasználó saját crontabja: rendszergazdai jog nélkül, közvetlenül olvasható."""
+    try:
+        p = subprocess.run(["crontab", "-l"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        raise RuntimeError("A crontab program nincs telepítve (a cron telepítéséhez rendszergazdai jog kell).")
+    return tm_parse(p.stdout if p.returncode == 0 else "", False)
+
+
+def tm_write_me(pre, jobs):
+    try:
+        if not pre and not jobs:
+            p = subprocess.run(["crontab", "-r"], capture_output=True, text=True)
+        else:
+            p = subprocess.run(["crontab", "-"], input=tm_render(pre, jobs, False), capture_output=True, text=True,
+                               encoding="utf-8")
+    except OSError:
+        raise RuntimeError("A crontab program nincs telepítve (a cron telepítéséhez rendszergazdai jog kell).")
+    if p.returncode != 0 and jobs:
+        raise RuntimeError("A crontab nem fogadta el a feladatokat: " + (p.stderr or "").strip()[:200])
+
+
+def tm_ensure_cron():
+    if not pkg_ok("cron"):
+        hlog("A cron nincs telepítve, telepítem…")
+        hrun(["apt-get", "update"], check=False)
+        hrun(["apt-get", "install", "-y", "cron"])
+    if hrun(["systemctl", "is-active", "--quiet", "cron.service"], check=False) != 0:
+        hrun(["systemctl", "enable", "--now", "cron.service"], check=False)
+
+
+def tm_clean_job(j, system):
+    if not isinstance(j, dict):
+        raise RuntimeError("Hibás feladat.")
+    name = str(j.get("name", "")).strip()
+    if len(name) > 80 or re.search(r"[\x00-\x1f\x7f]", name):
+        raise RuntimeError("A megnevezés egy soros, legfeljebb 80 karakteres lehet.")
+    sched = tm_check_schedule(j.get("schedule"))
+    cmd = str(j.get("command", "")).strip()
+    if not cmd:
+        raise RuntimeError("A parancs nem lehet üres.")
+    if len(cmd) > 1000 or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", cmd):
+        raise RuntimeError("A parancs egy soros, legfeljebb 1000 karakteres lehet.")
+    user = ""
+    if system:
+        user = str(j.get("user") or "root")
+        if not US_ANY_NAME_RE.match(user):
+            raise RuntimeError("Hibás futtató felhasználó.")
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            raise RuntimeError(f"Nincs ilyen felhasználó: {user}")
+    tpl = str(j.get("tpl", "")) if system else ""
+    if not re.fullmatch(r"shutdown[a-z0-9_=:, .-]{0,100}", tpl):
+        tpl = ""
+    return {"name": name, "schedule": sched, "user": user, "command": cmd, "enabled": bool(j.get("enabled", True)),
+            "tpl": tpl}
+
+
+def tm_collect():
+    cron = pkg_ok("cron")
+    _pre, system_jobs = tm_read("system", "")
+    users = {}
+    for u in ["root"] + sorted(pc_regular_users()):
+        users[u] = tm_read("user", u)[1] if cron else []
+    return {"cron": cron, "system": system_jobs, "users": users}
+
+
+def op_timer_list(r):
+    return "Az időzített feladatok listája frissítve.", tm_collect()
+
+
+def op_timer_save(r):
+    scope, user = tm_scope(r)
+    system = scope == "system"
+    raw = r.get("jobs")
+    if not isinstance(raw, list) or len(raw) > 300:
+        raise RuntimeError("Hibás feladatlista.")
+    jobs = [tm_clean_job(j, system) for j in raw]
+    tm_ensure_cron()
+    pre, _old = tm_read(scope, user)
+    if system and not pre and not _old:
+        pre = list(TM_SYS_HEADER)
+    tm_write(scope, user, pre, jobs)
+    return "Az időzített feladatok mentve.", tm_collect()
+
+
+def tm_shutdown_script():
+    return f"""#!/bin/sh
+# {APP_TITLE}: a gép időzített kikapcsolása (az Időzítő oldal sablonja hozza létre, kézzel ne szerkeszd).
+# Használat: shutdown-timer.sh <figyelmeztetés percben>
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WARN="${{1:-0}}"
+case "$WARN" in ''|*[!0-9]*) WARN=0 ;; esac
+if [ "$WARN" -gt 0 ]; then
+    MSG="A gép $WARN perc múlva kikapcsol. Mentsd el a munkádat!"
+    if command -v notify-send >/dev/null 2>&1; then
+        loginctl list-sessions --no-legend 2>/dev/null | while read -r sid uid user rest; do
+            [ "$uid" -ge 1000 ] 2>/dev/null || continue
+            [ -S "/run/user/$uid/bus" ] || continue
+            runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \\
+                notify-send -u critical -t 0 "Kikapcsolás" "$MSG" >/dev/null 2>&1 &
+        done
+    fi
+    exec shutdown -P "+$WARN" "$MSG"
+fi
+exec shutdown -P now "A gép kikapcsol."
+"""
+
+
+def op_timer_template(r):
+    enabled = bool(r.get("enabled"))
+    m = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", str(r.get("time", "")))
+    if not m:
+        raise RuntimeError("Az időpont ÓÓ:PP alakú legyen (pl. 22:30).")
+    hh, mi = int(m.group(1)), int(m.group(2))
+    try:
+        days = sorted({int(d) for d in (r.get("days") or [])})
+        warn = int(r.get("warn", 0))
+    except (TypeError, ValueError):
+        raise RuntimeError("Hibás nap vagy figyelmeztetési idő.")
+    if not days or not set(days) <= set(range(1, 8)):
+        raise RuntimeError("Legalább egy napot jelölj ki.")
+    if not 0 <= warn <= 120:
+        raise RuntimeError("A figyelmeztetés 0 és 120 perc között lehet.")
+    pre, jobs = tm_read("system", "")
+    old = next((j for j in jobs if j["tpl"].startswith("shutdown")), None)
+    if not enabled and not old:
+        return "A kikapcsolás időzítése nincs élesítve, nincs mit kikapcsolni.", tm_collect()
+    total, shift = hh * 60 + mi - warn, 0           # a figyelmeztetés miatt korábban indul a script
+    while total < 0:
+        total += 1440
+        shift -= 1
+    cron_days = sorted({(d - 1 + shift) % 7 + 1 for d in days})
+    dow = "*" if len(cron_days) == 7 else ",".join(str(d) for d in cron_days)
+    job = {"name": TM_TPL_NAME, "schedule": f"{total % 60} {total // 60} * * {dow}", "user": "root",
+           "command": f"{TM_SCRIPT} {warn}", "enabled": enabled,
+           "tpl": f"shutdown time={hh:02d}:{mi:02d} days={','.join(str(d) for d in days)} warn={warn}"}
+    if enabled:
+        tm_ensure_cron()
+        put(TM_SCRIPT, tm_shutdown_script(), 0o755)
+        if warn and not shutil.which("notify-send"):
+            hrun(["apt-get", "install", "-y", "libnotify-bin"], check=False)
+    if old:
+        jobs = [job if j is old else j for j in jobs]
+    else:
+        jobs.append(job)
+    if not pre and not old:
+        pre = list(TM_SYS_HEADER)
+    tm_write("system", "", pre, jobs)
+    return ("A gép automatikus kikapcsolása élesítve." if enabled else "A gép automatikus kikapcsolása kikapcsolva."), tm_collect()
+
+
+def op_timer_cancel(r):
+    rc = hrun([sbin_which("shutdown") or "shutdown", "-c"], check=False)
+    return ("A folyamatban lévő kikapcsolás megszakítva." if rc == 0
+            else "Nem volt folyamatban lévő (előre ütemezett) kikapcsolás."), None
+
+
+# --- a GUI által is használt, tisztán számító segédek (ütemezés összeállítása / felismerése / leírása)
+def tm_days_text(days):
+    """Napszámok (1 = hétfő … 7 = vasárnap) cron-alakban: a sorozatokat tartománnyá vonja össze."""
+    days = sorted(set(days))
+    if len(days) == 7:
+        return "*"
+    out, i = [], 0
+    while i < len(days):
+        j = i
+        while j + 1 < len(days) and days[j + 1] == days[j] + 1:
+            j += 1
+        out.append(str(days[i]) if j == i else (f"{days[i]},{days[j]}" if j == i + 1 else f"{days[i]}-{days[j]}"))
+        i = j + 1
+    return ",".join(out)
+
+
+def tm_build(mode, n=15, mi=0, ho=0, days=None, dom=1, expr=""):
+    if mode == "minute":
+        return "* * * * *"
+    if mode == "every_n":
+        return f"*/{int(n)} * * * *"
+    if mode == "hourly":
+        return f"{int(mi)} * * * *"
+    if mode == "daily":
+        return f"{int(mi)} {int(ho)} * * {tm_days_text(days or range(1, 8))}"
+    if mode == "monthly":
+        return f"{int(mi)} {int(ho)} {int(dom)} * *"
+    if mode == "reboot":
+        return "@reboot"
+    return str(expr).strip()
+
+
+def tm_expand_dow(s):
+    out = set()
+    for item in s.split(","):
+        m = re.fullmatch(r"([0-7])(?:-([0-7]))?", item)
+        if not m:
+            return None
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        if a > b:
+            return None
+        out |= {7 if x == 0 else x for x in range(a, b + 1)}
+    return sorted(out)
+
+
+def tm_detect(expr):
+    """Egy cron-kifejezésből (mód, paraméterek); amit nem ismer fel, az „egyéni”."""
+    e = (expr or "").strip()
+    alld = list(range(1, 8))
+    special = {"@hourly": ("hourly", {"mi": 0}),
+               "@daily": ("daily", {"mi": 0, "ho": 0, "days": alld}), "@midnight": ("daily", {"mi": 0, "ho": 0, "days": alld}),
+               "@weekly": ("daily", {"mi": 0, "ho": 0, "days": [7]}),
+               "@monthly": ("monthly", {"mi": 0, "ho": 0, "dom": 1})}
+    if e == "@reboot":
+        return "reboot", {}
+    if e in special:
+        return special[e]
+    f = e.split()
+    if len(f) == 5:
+        mi, ho, dom, mon, dow = f
+        def num(x, lo, hi):
+            return int(x) if re.fullmatch(r"[0-9]{1,2}", x) and lo <= int(x) <= hi else None
+        if f == ["*"] * 5:
+            return "minute", {}
+        m = re.fullmatch(r"\*/([0-9]{1,2})", mi)
+        if m and 2 <= int(m.group(1)) <= 59 and f[1:] == ["*"] * 4:
+            return "every_n", {"n": int(m.group(1))}
+        mm = num(mi, 0, 59)
+        if mm is not None:
+            if ho == "*" and dom == mon == dow == "*":
+                return "hourly", {"mi": mm}
+            hh = num(ho, 0, 23)
+            if hh is not None and mon == "*":
+                if dom == "*":
+                    days = alld if dow == "*" else tm_expand_dow(dow)
+                    if days:
+                        return "daily", {"mi": mm, "ho": hh, "days": days}
+                elif dow == "*" and num(dom, 1, 31) is not None:
+                    return "monthly", {"mi": mm, "ho": hh, "dom": int(dom)}
+    return "custom", {"expr": e}
+
+
+def tm_describe(expr):
+    mode, p = tm_detect(expr)
+    if mode == "minute":
+        return "Minden percben"
+    if mode == "every_n":
+        return f"{p['n']} percenként"
+    if mode == "hourly":
+        return f"Óránként, {p['mi']}. percben"
+    if mode == "daily":
+        d = p["days"]
+        label = ("Naponta" if d == list(range(1, 8)) else "Munkanapokon" if d == [1, 2, 3, 4, 5] else
+                 "Hétvégén" if d == [6, 7] else TM_DAY_FULL[d[0] - 1] if len(d) == 1 else
+                 ", ".join(TM_DAY_SHORT[x - 1] for x in d))
+        return f"{label}, {p['ho']:02d}:{p['mi']:02d}"
+    if mode == "monthly":
+        return f"Havonta, a hónap {p['dom']}. napján, {p['ho']:02d}:{p['mi']:02d}"
+    if mode == "reboot":
+        return "Rendszerindításkor"
+    return p["expr"]
+
+
+def tm_tpl_parse(tpl):
+    """A kikapcsolás-sablon címkéjéből (idő, napok, figyelmeztetés)."""
+    kv = dict(x.split("=", 1) for x in str(tpl).split()[1:] if "=" in x)
+    m = re.fullmatch(r"([0-9]{1,2}):([0-9]{2})", kv.get("time", ""))
+    try:
+        days = [int(x) for x in kv.get("days", "").split(",") if x]
+        warn = int(kv.get("warn", "0"))
+    except ValueError:
+        return None
+    if not m or not days:
+        return None
+    return {"hh": int(m.group(1)), "mm": int(m.group(2)), "days": days, "warn": warn}
+
+
 OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremove,
        "chrony": op_chrony, "chrony_ctl": op_chrony_ctl, "time": op_time,
        "wg_list": op_wg_list, "wg_save": op_wg_save, "wg_up": op_wg_up, "wg_down": op_wg_down,
@@ -3342,7 +3773,9 @@ OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremov
        "user_delete": op_user_delete,
        "self_update": op_self_update, "self_rollback": op_self_rollback,
        "tc_open": op_tc_open, "tc_close": op_tc_close, "tc_info": op_tc_info, "tc_create": op_tc_create,
-       "gd_prepare": op_gd_prepare, "pc_apply": op_pc_apply, "pc_status": op_pc_status}
+       "gd_prepare": op_gd_prepare, "pc_apply": op_pc_apply, "pc_status": op_pc_status,
+       "timer_list": op_timer_list, "timer_save": op_timer_save, "timer_template": op_timer_template,
+       "timer_cancel": op_timer_cancel}
 
 
 def helper_main():
@@ -3677,6 +4110,13 @@ XP_SVG["parental"] = ('<circle cx="15" cy="14" r="6" fill="#f5c27a" stroke="#8a5
                      '<path d="M34 31 V23 M34 31 L40 34" stroke="#222" stroke-width="2.2" stroke-linecap="round"/>'
                      '<circle cx="34" cy="31" r="1.6" fill="#222"/>')
 XP_FALLBACK_ICON["parental"] = "preferences-system-time"
+XP_SVG["timer"] = ('<circle cx="11" cy="11" r="6" fill="url(#a)" stroke="#0b2a7a"/>'
+                   '<circle cx="37" cy="11" r="6" fill="url(#a)" stroke="#0b2a7a"/>'
+                   '<circle cx="24" cy="26" r="15" fill="#fff" stroke="#0b2a7a" stroke-width="2.5"/>'
+                   '<path d="M24 26 V16 M24 26 L31 30" stroke="#222" stroke-width="2.4" stroke-linecap="round"/>'
+                   '<circle cx="24" cy="26" r="1.8" fill="#222"/>'
+                   '<path d="M14 42 L18 38 M34 38 L38 42" stroke="#0b2a7a" stroke-width="3" stroke-linecap="round"/>')
+XP_FALLBACK_ICON["timer"] = "appointment-soon"
 XP_CSS = """
 window.xp, window.xp.background, window.xp.dialog { background-color: #ECE9D8; background-image: none; color: #000000; }
 .xp box, .xp grid, .xp buttonbox, .xp .dialog-vbox, .xp .dialog-action-area { background-color: transparent; background-image: none; }
@@ -3850,6 +4290,8 @@ def gui_main(helper=None, run=True):
                  "Programok keresése, telepítése, eltávolítása, rendszerfrissítés és takarítás (apt és Flatpak)."),
                 ("Szülői felügyelet", self.page_parental, "parental",
                  "Napi gépidő-korlát és webes tartalomszűrés felhasználóknak és csoportoknak."),
+                ("Időzítő", self.page_timer, "timer",
+                 "Időzített feladatok grafikus szerkesztése (cron), és a gép automatikus kikapcsolása."),
                 ("Titkosítás", self.page_crypto, "crypto",
                  "Titkosított kötetek (tcplay), valamint fájlok és mappák titkosítása (age)."),
                 ("Tűzfal", self.page_firewall, "fw",
@@ -3874,6 +4316,7 @@ def gui_main(helper=None, run=True):
             self.pm_idx = [p[0] for p in pages].index("Csomagkezelő")
             self.us_idx = [p[0] for p in pages].index("Felhasználók")
             self.pc_idx = [p[0] for p in pages].index("Szülői felügyelet")
+            self.tm_idx = [p[0] for p in pages].index("Időzítő")
             self.cloud_idx = [p[0] for p in pages].index("Felhő tárhely")
             self.pm_loaded, self.pm_seq = False, 0
             self.nav_hist, self.nav_pos = [-1], 0
@@ -3997,6 +4440,8 @@ def gui_main(helper=None, run=True):
                     self.gd_refresh(info=True)
                 if idx == self.pc_idx:
                     self.pc_on_show()
+                if idx == self.tm_idx:
+                    self.tm_on_show()
             self.b_back.set_sensitive(self.nav_pos > 0)
             self.b_fwd.set_sensitive(self.nav_pos < len(self.nav_hist) - 1)
             self.b_up.set_sensitive(idx >= 0)
@@ -4203,6 +4648,8 @@ def gui_main(helper=None, run=True):
                 self.up_show_installed()
             if hasattr(self, "pc_st_time"):
                 self.pc_refresh_labels()
+            if hasattr(self, "tm_st_cron"):
+                self.tm_refresh_labels()
             if hasattr(self, "gd_b_connect"):
                 self.gd_refresh()
             if hasattr(self, "cr_store"):
@@ -6392,6 +6839,443 @@ def gui_main(helper=None, run=True):
                 kind, name = ("user" if rb_u.get_active() else "group"), cb.get_active_text()
             res = {"kind": kind, "name": name, "filter": chk_f.get_active(),
                    "time": {"enabled": chk_t.get_active(), "days": days, "window": window}}
+            d.destroy()
+            return res
+
+
+        # ------------------------------------------------------ Időzítő (cron)
+        TM_DAY_NAMES = ("Hétfő", "Kedd", "Szerda", "Csütörtök", "Péntek", "Szombat", "Vasárnap")
+        TM_MODES = (("minute", "Percenként"), ("every_n", "Néhány percenként"), ("hourly", "Óránként"),
+                    ("daily", "Naponta, vagy kiválasztott napokon"), ("monthly", "Havonta"),
+                    ("reboot", "A gép indulásakor"), ("custom", "Egyéni (cron-kifejezés)"))
+
+        def tm_two_digit(self, sp):
+            sp.connect("output", lambda s: s.set_text("%02d" % int(s.get_value())) or True)
+            return sp
+
+        def page_timer(self):
+            b = self.mk_page("Időzítő",
+                             "Időzített feladatok grafikus szerkesztése (cron): rendszerszintű és felhasználói feladatok, "
+                             "valamint a gép automatikus kikapcsolása. Az időpontok a gép helyi idejében értendők.")
+            self.head(b, "Állapot")
+            self.tm_st_cron = self.lab("")
+            b.pack_start(self.tm_st_cron, False, False, 0)
+            self.pkg_row(b, "Időzítő szolgáltatás (cron)",
+                         "A feladatokat időben elindító szolgáltatás és az értesítések programja a Debian-tárolóból.", "cron",
+                         [("pkg", {"action": "install", "pkgs": ["cron", "libnotify-bin"]})],
+                         [("pkg", {"action": "remove", "pkgs": ["cron"]})])
+            self.tm_data = {"cron": pkg_ok("cron"), "system": [], "users": {}}
+            self.tm_loaded = False
+            self.tm_me_jobs, self.tm_me_pre = [], []
+            self.tm_me = pwd.getpwuid(os.getuid()).pw_name
+            # --- sablon: a gép kikapcsolása
+            self.head(b, "Sablon: a gép automatikus kikapcsolása")
+            b.pack_start(self.lab("Pipáld be, add meg az időpontot és a napokat, majd kattints a „Sablon alkalmazása” gombra: "
+                                  "ettől kezdve a gép a megadott időben magától kikapcsol. A kikapcsolás előtt a "
+                                  "bejelentkezett felhasználók értesítést kapnak."), False, False, 0)
+            self.tm_chk = Gtk.CheckButton(label="A gép automatikus kikapcsolása legyen bekapcsolva")
+            b.pack_start(self.tm_chk, False, False, 0)
+            trow = Gtk.Box(spacing=6)
+            self.tm_hh = self.tm_two_digit(Gtk.SpinButton.new_with_range(0, 23, 1))
+            self.tm_mm = self.tm_two_digit(Gtk.SpinButton.new_with_range(0, 59, 1))
+            self.tm_hh.set_value(22)
+            self.tm_warn = Gtk.SpinButton.new_with_range(0, 60, 1)
+            self.tm_warn.set_value(5)
+            for w in (Gtk.Label(label="Kikapcsolás időpontja:"), self.tm_hh, Gtk.Label(label=":"), self.tm_mm,
+                      Gtk.Label(label="   Figyelmeztetés ennyi perccel előtte:"), self.tm_warn,
+                      Gtk.Label(label="(0 = figyelmeztetés nélkül)")):
+                trow.pack_start(w, False, False, 0)
+            b.pack_start(trow, False, False, 0)
+            drow = Gtk.Box(spacing=10)
+            drow.pack_start(Gtk.Label(label="Napok:"), False, False, 0)
+            self.tm_days = []
+            for i, n in enumerate(self.TM_DAY_NAMES):
+                c = Gtk.CheckButton(label=n)
+                c.set_active(True)
+                drow.pack_start(c, False, False, 0)
+                self.tm_days.append(c)
+            b.pack_start(drow, False, False, 0)
+
+            def setdays(idxs):
+                for i, c in enumerate(self.tm_days):
+                    c.set_active(i in idxs)
+            qrow = Gtk.Box(spacing=8)
+            qrow.pack_start(self.btn("Minden nap", lambda *_: setdays(range(7))), False, False, 0)
+            qrow.pack_start(self.btn("Munkanapok", lambda *_: setdays(range(5))), False, False, 0)
+            qrow.pack_start(self.btn("Hétvége", lambda *_: setdays((5, 6))), False, False, 0)
+            b.pack_start(qrow, False, False, 0)
+            self.tm_tpl_state = self.lab("")
+            b.pack_start(self.tm_tpl_state, False, False, 0)
+            arow = Gtk.Box(spacing=8)
+            arow.pack_start(self.btn("Sablon alkalmazása", self.tm_tpl_apply), False, False, 0)
+            arow.pack_start(self.btn("Folyamatban lévő kikapcsolás megszakítása", self.tm_cancel), False, False, 0)
+            b.pack_start(arow, False, False, 0)
+            # --- időzített feladatok (grafikus crontab)
+            self.head(b, "Időzített feladatok")
+            b.pack_start(self.lab("A „Saját feladataim” a bejelentkezett felhasználó saját crontabja: ehhez nem kell rendszergazdai jelszó, "
+                                  "a feladatok a saját jogaival futnak. A rendszerszintű feladatok bármelyik felhasználó nevében futhatnak "
+                                  "(alapból root), a többi felhasználó crontabja is csak hitelesítéssel érhető el. A már meglévő, nem ezzel a "
+                                  "programmal létrehozott sorok is láthatók és kezelhetők."), False, False, 0)
+            srow = Gtk.Box(spacing=8)
+            srow.pack_start(Gtk.Label(label="Terület:"), False, False, 0)
+            self.tm_scope = Gtk.ComboBoxText()
+            self.tm_scope_keys = ["me", "system"]
+            self.tm_scope.append_text("Saját feladataim (rendszergazdai jelszó nélkül)")
+            self.tm_scope.append_text("Rendszerszintű feladatok (hitelesítéssel)")
+            self.tm_scope.set_active(0)
+            self.tm_scope_h = self.tm_scope.connect("changed", lambda *_: self.tm_render())
+            srow.pack_start(self.tm_scope, True, True, 0)
+            self.tm_b_load = self.btn("Rendszerszintű és más felhasználók listája (hitelesítéssel)", self.tm_refresh)
+            srow.pack_start(self.tm_b_load, False, False, 0)
+            b.pack_start(srow, False, False, 0)
+            self.tm_store = Gtk.ListStore(int, str, str, str, str, str, str)
+            self.tm_tv, sw = self.pm_list_view(self.tm_store, [
+                ("Be", 1, False, False, 1), ("Megnevezés", 2, False, True, 2), ("Mikor", 3, False, True, None),
+                ("Cron", 6, False, False, 6), ("Futtató", 4, False, False, 4), ("Parancs", 5, False, True, 5)])
+            self.tm_tv.get_selection().connect("changed", lambda *_: self.tm_sens())
+            self.tm_tv.connect("row-activated", lambda *_: self.tm_edit())
+            b.pack_start(sw, True, True, 0)
+            bar = Gtk.Box(spacing=8)
+            self.tm_b_new = self.btn("Új feladat…", self.tm_new)
+            self.tm_b_edit = self.btn("Szerkesztés…", self.tm_edit)
+            self.tm_b_toggle = self.btn("Be/ki kapcsolás", self.tm_toggle)
+            self.tm_b_del = self.btn("Törlés…", self.tm_delete)
+            for w in (self.tm_b_new, self.tm_b_edit, self.tm_b_toggle, self.tm_b_del):
+                bar.pack_start(w, False, False, 0)
+            b.pack_start(bar, False, False, 0)
+            self.tm_me_load()
+            self.tm_render()
+            self.tm_refresh_labels()
+            return b
+
+        # --- állapot, megjelenítés
+        def tm_refresh_labels(self):
+            ok = pkg_ok("cron")
+            act = gd_run(["systemctl", "is-active", "cron.service"], 10)[0] == 0
+            self.tm_st_cron.set_text("⚠ Időzítő: a cron nincs telepítve (az első mentéskor magától telepítődik, vagy telepítsd itt)." if not ok else
+                                     ("● Időzítő: a cron szolgáltatás fut." if act else
+                                      "○ Időzítő: a cron telepítve van, de nem fut (az első mentéskor elindul)."))
+
+        def tm_cur(self):
+            i = max(self.tm_scope.get_active(), 0)
+            key = self.tm_scope_keys[i] if i < len(self.tm_scope_keys) else "me"
+            if key == "me":
+                return "me", self.tm_me
+            return ("system", "") if key == "system" else ("user", key.split(":", 1)[1])
+
+        def tm_jobs(self):
+            scope, user = self.tm_cur()
+            if scope == "me":
+                return self.tm_me_jobs
+            return self.tm_data["system"] if scope == "system" else self.tm_data["users"].get(user, [])
+
+        def tm_fill_scopes(self):
+            scope, user = self.tm_cur()
+            keep = scope if scope in ("me", "system") else "user:" + user
+            self.tm_scope.handler_block(self.tm_scope_h)
+            self.tm_scope.remove_all()
+            self.tm_scope_keys = ["me", "system"]
+            self.tm_scope.append_text("Saját feladataim (rendszergazdai jelszó nélkül)")
+            self.tm_scope.append_text("Rendszerszintű feladatok (hitelesítéssel)")
+            for u in self.tm_data["users"]:
+                self.tm_scope_keys.append("user:" + u)
+                self.tm_scope.append_text(f"Felhasználó: {u}")
+            self.tm_scope.set_active(self.tm_scope_keys.index(keep) if keep in self.tm_scope_keys else 0)
+            self.tm_scope.handler_unblock(self.tm_scope_h)
+
+        def tm_render(self):
+            sel = self.tm_selected()
+            self.tm_store.clear()
+            for i, j in enumerate(self.tm_jobs()):
+                self.tm_store.append([i, "✔" if j["enabled"] else "—",
+                                      j["name"] or ("(sablon)" if j.get("tpl") else ""),
+                                      tm_describe(j["schedule"]), j.get("user", ""), j["command"], j["schedule"]])
+            if sel is not None:
+                for row in self.tm_store:
+                    if row[0] == sel:
+                        self.tm_tv.get_selection().select_iter(row.iter)
+            self.tm_sens()
+
+        def tm_selected(self):
+            model, it = self.tm_tv.get_selection().get_selected()
+            return model[it][0] if it else None
+
+        def tm_sens(self):
+            i = self.tm_selected()
+            jobs = self.tm_jobs()
+            have = i is not None and i < len(jobs)
+            tpl = have and bool(jobs[i].get("tpl"))
+            self.tm_b_edit.set_sensitive(have and not tpl)
+            self.tm_b_toggle.set_sensitive(have)
+            self.tm_b_del.set_sensitive(have)
+            scope = self.tm_cur()[0]
+            self.tm_b_new.set_sensitive(bool(shutil.which("crontab")) if scope == "me" else self.tm_loaded)
+
+        def tm_sync_template(self):
+            job = next((j for j in self.tm_data["system"] if str(j.get("tpl", "")).startswith("shutdown")), None)
+            info = tm_tpl_parse(job["tpl"]) if job else None
+            if not info:
+                self.tm_chk.set_active(False)
+                self.tm_tpl_state.set_text("○ A gép automatikus kikapcsolása jelenleg nincs élesítve.")
+                return
+            self.tm_chk.set_active(bool(job["enabled"]))
+            self.tm_hh.set_value(info["hh"])
+            self.tm_mm.set_value(info["mm"])
+            self.tm_warn.set_value(info["warn"])
+            for i, c in enumerate(self.tm_days):
+                c.set_active(i + 1 in info["days"])
+            when = tm_describe(tm_build("daily", mi=info["mm"], ho=info["hh"], days=info["days"]))
+            w = f"; {info['warn']} perccel előtte figyelmeztet" if info["warn"] else ""
+            self.tm_tpl_state.set_text((f"● Élesítve: a gép kikapcsol – {when}{w}." if job["enabled"] else
+                                        f"○ Be van állítva ({when}), de ki van kapcsolva, nincs élesítve."))
+
+        # --- műveletek
+        def tm_refresh(self, *_):
+            self.run_task([("timer_list", {})], self.tm_done)
+
+        def tm_done(self, rc, msg, data):
+            if rc == 0 and isinstance(data, dict) and "system" in data:
+                self.tm_data, self.tm_loaded = data, True
+                self.tm_b_load.set_label("Lista frissítése")
+                self.tm_fill_scopes()
+                self.tm_render()
+                self.tm_sync_template()
+            self.tm_refresh_labels()
+
+        def tm_on_show(self):
+            self.tm_me_load()
+            self.tm_render()
+            self.tm_refresh_labels()
+            p = getattr(self.h, "p", None)
+            if not self.tm_loaded and p is not None and p.poll() is None:
+                self.tm_refresh()
+
+        def tm_me_load(self):
+            try:
+                self.tm_me_pre, self.tm_me_jobs = tm_read_me()
+            except RuntimeError:
+                self.tm_me_pre, self.tm_me_jobs = [], []
+
+        def tm_save(self, jobs):
+            scope, user = self.tm_cur()
+            if scope == "me":       # a saját crontab közvetlenül, hitelesítés nélkül írható
+                try:
+                    clean = [tm_clean_job(j, False) for j in jobs]
+                    pre, _old = tm_read_me()
+                    tm_write_me(pre, clean)
+                except RuntimeError as e:
+                    self.say(1, str(e))
+                    return
+                self.tm_me_load()
+                self.tm_render()
+                self.say(0, "A saját időzített feladataid mentve.")
+                return
+            self.run_task([("timer_save", {"scope": scope, "user": user, "jobs": jobs})], self.tm_done)
+
+        def tm_new(self, *_):
+            scope, _u = self.tm_cur()
+            j = self.tm_job_dialog(None, scope == "system")
+            if j:
+                self.tm_save(list(self.tm_jobs()) + [j])
+
+        def tm_edit(self, *_):
+            i, jobs = self.tm_selected(), self.tm_jobs()
+            if i is None or i >= len(jobs):
+                return
+            if jobs[i].get("tpl"):
+                self.say(1, "Ezt a feladatot a „Sablon: a gép automatikus kikapcsolása” rész szerkeszti.")
+                return
+            scope, _u = self.tm_cur()
+            j = self.tm_job_dialog(jobs[i], scope == "system")
+            if j:
+                new = list(jobs)
+                new[i] = j
+                self.tm_save(new)
+
+        def tm_toggle(self, *_):
+            i, jobs = self.tm_selected(), self.tm_jobs()
+            if i is None or i >= len(jobs):
+                return
+            new = [dict(j) for j in jobs]
+            new[i]["enabled"] = not new[i]["enabled"]
+            self.tm_save(new)
+
+        def tm_delete(self, *_):
+            i, jobs = self.tm_selected(), self.tm_jobs()
+            if i is None or i >= len(jobs):
+                return
+            label = jobs[i]["name"] or jobs[i]["command"][:50]
+            if self.confirm(f"Törlöd ezt az időzített feladatot?\n\n{label}"):
+                self.tm_save([j for k, j in enumerate(jobs) if k != i])
+
+        def tm_tpl_apply(self, *_):
+            days = [i + 1 for i, c in enumerate(self.tm_days) if c.get_active()]
+            if self.tm_chk.get_active() and not days:
+                self.say(1, "Legalább egy napot jelölj ki a kikapcsoláshoz.")
+                return
+            params = {"enabled": self.tm_chk.get_active(), "days": days or [1],
+                      "time": f"{int(self.tm_hh.get_value()):02d}:{int(self.tm_mm.get_value()):02d}",
+                      "warn": int(self.tm_warn.get_value())}
+            self.run_task([("timer_template", params)], self.tm_done)
+
+        def tm_cancel(self, *_):
+            self.run_task([("timer_cancel", {})])
+
+        # --- szerkesztő ablak
+        def tm_job_dialog(self, job, system):
+            editing = job is not None
+            d, area = self.xp_dialog("Feladat szerkesztése" if editing else "Új időzített feladat", "timer",
+                                     "Add meg, mit és mikor futtasson a gép.", "Mentés")
+            d.set_default_size(660, -1)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            g.set_border_width(16)
+            area.pack_start(g, False, False, 0)
+            name = Gtk.Entry()
+            name.set_hexpand(True)
+            name.set_placeholder_text("pl. Éjszakai mentés (nem kötelező)")
+            cmd = Gtk.Entry()
+            cmd.set_placeholder_text("pl. /usr/local/bin/mentes.sh")
+            cmd.set_hexpand(True)
+            r = 0
+            g.attach(Gtk.Label(label="Megnevezés:", xalign=1), 0, r, 1, 1)
+            g.attach(name, 1, r, 1, 1)
+            r += 1
+            g.attach(Gtk.Label(label="Parancs:", xalign=1), 0, r, 1, 1)
+            g.attach(cmd, 1, r, 1, 1)
+            r += 1
+            who = Gtk.ComboBoxText()
+            users = list(self.tm_data["users"]) or ["root"]
+            if system:
+                for u in users:
+                    who.append_text(u)
+                g.attach(Gtk.Label(label="Futtató felhasználó:", xalign=1), 0, r, 1, 1)
+                g.attach(who, 1, r, 1, 1)
+                r += 1
+            mode_cb = Gtk.ComboBoxText()
+            keys = [k for k, _t in self.TM_MODES]
+            for _k, t in self.TM_MODES:
+                mode_cb.append_text(t)
+            g.attach(Gtk.Label(label="Mikor fusson:", xalign=1), 0, r, 1, 1)
+            g.attach(mode_cb, 1, r, 1, 1)
+            r += 1
+            stack = Gtk.Stack()
+            g.attach(stack, 1, r, 1, 1)
+            r += 1
+
+            def spin(lo, hi, val, two=False):
+                s = Gtk.SpinButton.new_with_range(lo, hi, 1)
+                s.set_value(val)
+                return self.tm_two_digit(s) if two else s
+
+            def rowbox(*ws):
+                bx = Gtk.Box(spacing=6)
+                for w in ws:
+                    bx.pack_start(w, False, False, 0)
+                return bx
+            w_n, w_hmi = spin(2, 59, 15), spin(0, 59, 0)
+            w_dh, w_dm = spin(0, 23, 8, True), spin(0, 59, 0, True)
+            w_mdom, w_mh, w_mm = spin(1, 31, 1), spin(0, 23, 8, True), spin(0, 59, 0, True)
+            w_days = [Gtk.CheckButton(label=n) for n in self.TM_DAY_NAMES]
+            for c in w_days:
+                c.set_active(True)
+            w_expr = Gtk.Entry()
+            w_expr.set_placeholder_text("perc óra nap hónap hét-napja, pl. 30 2 * * 1-5")
+            w_expr.set_hexpand(True)
+            stack.add_named(Gtk.Label(label="Minden percben lefut.", xalign=0), "minute")
+            stack.add_named(rowbox(Gtk.Label(label="Ennyi percenként:"), w_n, Gtk.Label(label="perc")), "every_n")
+            stack.add_named(rowbox(Gtk.Label(label="Minden órában, ennyi perckor:"), w_hmi), "hourly")
+            dv = Gtk.Box(orientation=V, spacing=6)
+            dv.pack_start(rowbox(*w_days), False, False, 0)
+            dv.pack_start(rowbox(Gtk.Label(label="Időpont:"), w_dh, Gtk.Label(label=":"), w_dm), False, False, 0)
+            stack.add_named(dv, "daily")
+            mv = Gtk.Box(orientation=V, spacing=6)
+            mv.pack_start(rowbox(Gtk.Label(label="A hónap"), w_mdom, Gtk.Label(label=". napján (a rövidebb hónapokban kimarad)")),
+                          False, False, 0)
+            mv.pack_start(rowbox(Gtk.Label(label="Időpont:"), w_mh, Gtk.Label(label=":"), w_mm), False, False, 0)
+            stack.add_named(mv, "monthly")
+            stack.add_named(Gtk.Label(label="Egyszer fut le, amikor a gép elindul.", xalign=0), "reboot")
+            stack.add_named(w_expr, "custom")
+            prev = Gtk.Label(xalign=0)
+            prev.set_line_wrap(True)
+            area.pack_start(prev, False, False, 4)
+            err = Gtk.Label(xalign=0)
+            err.set_line_wrap(True)
+            err.set_margin_start(16)
+            err.set_margin_end(16)
+            area.pack_start(err, False, False, 4)
+
+            def current():
+                mode = keys[max(mode_cb.get_active(), 0)]
+                return tm_build(mode, n=w_n.get_value(), mi=(w_hmi.get_value() if mode == "hourly" else
+                                                             w_dm.get_value() if mode == "daily" else w_mm.get_value()),
+                                ho=(w_dh.get_value() if mode == "daily" else w_mh.get_value()),
+                                days=[i + 1 for i, c in enumerate(w_days) if c.get_active()] or [1],
+                                dom=w_mdom.get_value(), expr=w_expr.get_text())
+
+            def update(*_):
+                mode = keys[max(mode_cb.get_active(), 0)]
+                stack.set_visible_child_name(mode)
+                try:
+                    e = tm_check_schedule(current())
+                    prev.set_markup(f"Időzítés: <b>{GLib.markup_escape_text(tm_describe(e))}</b>   (cron: <tt>{GLib.markup_escape_text(e)}</tt>)")
+                except RuntimeError as ex:
+                    prev.set_markup(f'<span foreground="#b91c1c">⚠ {GLib.markup_escape_text(str(ex))}</span>')
+            mode_cb.connect("changed", update)
+            for w in (w_n, w_hmi, w_dh, w_dm, w_mdom, w_mh, w_mm):
+                w.connect("value-changed", update)
+            for c in w_days:
+                c.connect("toggled", update)
+            w_expr.connect("changed", update)
+            # kezdőértékek
+            if editing:
+                name.set_text(job["name"])
+                cmd.set_text(job["command"])
+                if system and job.get("user") in users:
+                    who.set_active(users.index(job["user"]))
+                mode, p = tm_detect(job["schedule"])
+                mode_cb.set_active(keys.index(mode))
+                if mode == "every_n":
+                    w_n.set_value(p["n"])
+                elif mode == "hourly":
+                    w_hmi.set_value(p["mi"])
+                elif mode == "daily":
+                    w_dh.set_value(p["ho"])
+                    w_dm.set_value(p["mi"])
+                    for i, c in enumerate(w_days):
+                        c.set_active(i + 1 in p["days"])
+                elif mode == "monthly":
+                    w_mdom.set_value(p["dom"])
+                    w_mh.set_value(p["ho"])
+                    w_mm.set_value(p["mi"])
+                elif mode == "custom":
+                    w_expr.set_text(p["expr"])
+            else:
+                mode_cb.set_active(keys.index("daily"))
+                if system:
+                    who.set_active(users.index("root") if "root" in users else 0)
+            d.show_all()
+            update()
+            while True:
+                if d.run() != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return None
+                msg = ""
+                c = cmd.get_text().strip()
+                if not c:
+                    msg = "A parancs nem lehet üres."
+                elif len(name.get_text().strip()) > 80:
+                    msg = "A megnevezés legfeljebb 80 karakter lehet."
+                try:
+                    sched = tm_check_schedule(current())
+                except RuntimeError as ex:
+                    msg = msg or str(ex)
+                if msg:
+                    err.set_markup(f'<span foreground="#b91c1c">⚠ {GLib.markup_escape_text(msg)}</span>')
+                    continue
+                break
+            res = {"name": name.get_text().strip(), "schedule": sched, "command": c,
+                   "user": (who.get_active_text() or "root") if system else "",
+                   "enabled": job["enabled"] if editing else True, "tpl": ""}
             d.destroy()
             return res
 
