@@ -7623,7 +7623,7 @@ def gui_main(helper=None, run=True):
 
 
         # ------------------------------------------------ UPDATE modul
-        UPD_STATUS_TXT = {"done": "Megvan", "new": "Új, függőben", "changed": "Módosult, függőben",
+        UPD_STATUS_TXT = {"done": "Telepítve", "new": "Új, függőben", "changed": "Módosult, függőben",
                           "failed": "Korábban hibás, függőben",
                           "nosig": "Nincs aláírás, nem futtatható"}
 
