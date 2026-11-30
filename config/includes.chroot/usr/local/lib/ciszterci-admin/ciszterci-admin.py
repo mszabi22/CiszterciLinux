@@ -24,7 +24,7 @@ POLKIT_ID = "hu." + APP_NAME.replace("-", ".") + ".vpn"
 POLKIT_POLICY = f"/usr/share/polkit-1/actions/{POLKIT_ID}.policy"
 POLKIT_RULE = f"/etc/polkit-1/rules.d/49-{APP_NAME}-vpn.rules"
 REQUIRED = ["python3", "python3-gi", "gir1.2-gtk-3.0", "pkexec"]
-POLKIT_AGENTS = ["policykit-1-gnome", "polkit-1-gnome", "xfce-polkit", "lxpolkit"]
+POLKIT_AGENTS = ["policykit-1-gnome", "polkit-1-gnome", "xfce-polkit", "lxpolkit", "mate-polkit"]
 
 GREETER_CONF = "/etc/lightdm/lightdm-gtk-greeter.conf"
 LIGHTDM_CONF = "/etc/lightdm/lightdm.conf"
