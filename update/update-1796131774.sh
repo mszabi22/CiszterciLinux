@@ -6,6 +6,6 @@ chmod 655 /usr/local/bin/*
 rm -rf /home/*/Desktop
 rm -rf /etc/skel/Desktop
 
-apt install -y gnome-disk-utility
+apt-get install -y gnome-disk-utility
 
 
