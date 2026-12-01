@@ -11,10 +11,10 @@ windowPlacement:    center
 strings:
     productName:         Ciszterci Linux
     shortProductName:    Ciszterci
-    version:             26.10
-    shortVersion:        26.10
-    versionedName:       Ciszterci Linux 26.10
-    shortVersionedName:  Ciszterci Linux 26.10
+    version:             2026
+    shortVersion:        2026
+    versionedName:       Ciszterci Linux
+    shortVersionedName:  Ciszterci Linux
     bootloaderEntryName: Ciszterci Linux
     productUrl:          "https://linux.crnl.hu"
     supportUrl:          ""
