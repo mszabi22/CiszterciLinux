@@ -4091,6 +4091,985 @@ def updates_cli_main():
         return 1
 
 
+# ------------------------------------------------------------ posztkvantum-titkosítás (ML-KEM + AES-256-GCM)
+# Szabványos építőelemek, saját algoritmus nélkül:
+#   kulcsegységesítés: ML-KEM-768 / ML-KEM-1024 (NIST FIPS 203)
+#   szimmetrikus titkosítás: AES-256-GCM (NIST SP 800-38D), darabolt (STREAM-szerű) adatfolyamban
+#   kulcsleszármaztatás: HKDF-SHA-256 (RFC 5869), fejlécvédelem: HMAC-SHA-256 (RFC 2104)
+#   jelszóból kulcs: Argon2id (RFC 9106)
+# A megvalósítást a pyca/cryptography adja (OpenSSL-alapú); a program ehhez nem tartalmaz saját kriptográfiát.
+PQ_LIB = f"{LIBDIR}/pqlib"                       # a rögzített, ellenőrző összeggel védett modul helye
+PQ_FILE_MAGIC = b"PQENC\x00"
+PQ_FILE_VERSION = 1
+PQ_KEY_MAGIC = b"PQKY"
+PQ_KEY_VERSION = 1
+PQ_CHUNK = 262144                                 # 256 KiB-os blokkok: a memóriahasználat a fájlmérettől független
+PQ_MIN_CHUNK, PQ_MAX_CHUNK = 4096, 8 * 1024 * 1024
+PQ_MAX_HEADER = 1 << 20
+PQ_MIN_PASS = 10
+PQ_ARGON = {"m": 65536, "i": 3, "p": 4}           # RFC 9106 2. ajánlott paraméterkészlet: 64 MiB, 3 menet, 4 szál
+PQ_ARGON_CAP = {"m": 1 << 20, "i": 10, "p": 16}   # beolvasáskor ennél nagyobb költséget nem fogadunk el (DoS ellen)
+PQ_KEMS = {1: ("ML-KEM-768", 1184, 1088), 2: ("ML-KEM-1024", 1568, 1568)}   # név, nyilvános kulcs, rejtjelezett kulcs hossza
+PQ_CRITICAL_SUPPORTED = ()                        # a fejlécben "crit"-ként megadott, általunk ismert szolgáltatások
+PQ_MIN_CRYPTO = (47, 0)                           # az ML-KEM a pyca/cryptography 47.0 óta érhető el
+
+PQ_PINS = {
+    "cffi|aarch64|cp311": ("https://files.pythonhosted.org/packages/b8/56/6033f5e86e8cc9bb629f0077ba71679508bdf54a9a5e112a3c0b91870332/cffi-2.0.0-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                          "730cacb21e1bdff3ce90babf007d0a0917cc3e6492f336c2f0134101e0944f93", 216476),
+    "cffi|aarch64|cp312": ("https://files.pythonhosted.org/packages/d5/72/12b5f8d3865bf0f87cf1404d8c374e7487dcf097a1c91c436e72e6badd83/cffi-2.0.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                          "b21e08af67b8a103c71a250401c78d5e0893beff75e28c53c98f4de42f774062", 220097),
+    "cffi|aarch64|cp313": ("https://files.pythonhosted.org/packages/a9/f5/a2c23eb03b61a0b8747f211eb716446c826ad66818ddc7810cc2cc19b3f2/cffi-2.0.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                          "d48a880098c96020b02d5a1f7d9251308510ce8858940e6fa99ece33f610838b", 220101),
+    "cffi|aarch64|cp314": ("https://files.pythonhosted.org/packages/d6/43/0e822876f87ea8a4ef95442c3d766a06a51fc5298823f884ef87aaad168c/cffi-2.0.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                          "24b6f81f1983e6df8db3adc38562c83f7d4a0c36162885ec7f7b77c7dcbec97b", 220049),
+    "cffi|x86_64|cp311": ("https://files.pythonhosted.org/packages/d7/91/500d892b2bf36529a75b77958edfcd5ad8e2ce4064ce2ecfeab2125d72d1/cffi-2.0.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+                         "8941aaadaf67246224cee8c3803777eed332a19d909b47e29c9842ef1e79ac26", 215574),
+    "cffi|x86_64|cp312": ("https://files.pythonhosted.org/packages/78/2d/7fa73dfa841b5ac06c7b8855cfc18622132e365f5b81d02230333ff26e9e/cffi-2.0.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+                         "3e17ed538242334bf70832644a32a7aae3d83b57567f9fd60a26257e992b79ba", 219572),
+    "cffi|x86_64|cp313": ("https://files.pythonhosted.org/packages/98/df/0a1755e750013a2081e863e7cd37e0cdd02664372c754e5560099eb7aa44/cffi-2.0.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+                         "c8d3b5532fc71b7a77c09192b4a5a200ea992702734a2e9279a37f2478236f26", 219499),
+    "cffi|x86_64|cp314": ("https://files.pythonhosted.org/packages/47/d9/d83e293854571c877a92da46fdec39158f8d7e68da75bf73581225d28e90/cffi-2.0.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+                         "afb8db5439b81cf9c9d0c80404b60c3cc9c3add93e114dcae767f1477cb53775", 219244),
+    "cryptography|aarch64|": ("https://files.pythonhosted.org/packages/38/6b/61a3f8d8c5e1e49a6cddccafc4015cc1c0021360ab0acb4080e7a423644a/cryptography-50.0.2-cp311-abi3-manylinux_2_28_aarch64.whl",
+                             "f9f6143a8c75945eb960d9eb98905a441394abfa24afaae239d514ffb2586480", 4738340),
+    "cryptography|x86_64|": ("https://files.pythonhosted.org/packages/1a/f1/b474e930c4d910328780e3940da76f5aa5cbc48ce1fc14e44d239d9ea9db/cryptography-50.0.2-cp311-abi3-manylinux_2_28_x86_64.whl",
+                            "4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856", 4753050),
+}
+
+
+class PqError(RuntimeError):
+    """Felhasználónak szóló, titkot nem tartalmazó hibaüzenet."""
+
+
+_PQ = None
+
+
+def pq_wipe(b):
+    """A titkos bájtok felülírása (legjobb szándék szerint: a Python nem garantálja a memória törlését)."""
+    if isinstance(b, bytearray):
+        for i in range(len(b)):
+            b[i] = 0
+
+
+def pq_crypto():
+    """A rögzített modul (vagy egy elég új rendszer-cryptography) betöltése; hibánál érthető üzenet."""
+    global _PQ
+    if _PQ is not None:
+        return _PQ
+    import types
+    if os.path.isdir(PQ_LIB) and PQ_LIB not in sys.path:
+        sys.path.insert(0, PQ_LIB)
+    try:
+        import cryptography
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives import hashes, hmac
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    except Exception as e:  # noqa: BLE001  (ImportError, AttributeError, a hiányzó natív modul stb.)
+        raise PqError("A posztkvantum modul nincs telepítve, vagy nem használható. Telepítsd a Posztkvantum fülön "
+                      f"({type(e).__name__}).")
+    ver = tuple(int(x) for x in re.findall(r"\d+", cryptography.__version__)[:2])
+    if ver < PQ_MIN_CRYPTO:
+        raise PqError(f"A betöltött cryptography ({cryptography.__version__}) túl régi az ML-KEM-hez "
+                      f"(legalább {PQ_MIN_CRYPTO[0]}.{PQ_MIN_CRYPTO[1]} kell). Telepítsd a rögzített modult, majd indítsd újra a programot.")
+    _PQ = types.SimpleNamespace(
+        version=cryptography.__version__, InvalidTag=InvalidTag, hashes=hashes, hmac=hmac, AESGCM=AESGCM,
+        Argon2id=Argon2id, HKDF=HKDF,
+        kem_priv={1: mlkem.MLKEM768PrivateKey, 2: mlkem.MLKEM1024PrivateKey},
+        kem_pub={1: mlkem.MLKEM768PublicKey, 2: mlkem.MLKEM1024PublicKey})
+    return _PQ
+
+
+def pq_hkdf(P, ikm, salt, info, length=32):
+    return P.HKDF(algorithm=P.hashes.SHA256(), length=length, salt=salt, info=info).derive(ikm)
+
+
+def pq_selftest():
+    """Ismert-válaszos (KAT) és működési ellenőrzések a használt építőelemekre; sikertelenség esetén kivétel."""
+    P = pq_crypto()
+    done = []
+    try:
+        okm = P.HKDF(algorithm=P.hashes.SHA256(), length=42, salt=bytes(range(13)), info=bytes(range(0xf0, 0xfa))).derive(b"\x0b" * 22)
+        assert okm.hex() == ("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"), "HKDF"
+        done.append("HKDF-SHA-256 (RFC 5869, 1. tesztvektor)")
+        sealed = P.AESGCM(bytes(32)).encrypt(bytes(12), b"", None)
+        assert sealed.hex() == "530f8afbc74536b9a963b4f1c4cb738b", "AES-256-GCM"
+        done.append("AES-256-GCM (NIST tesztvektor)")
+        for kid, (name, _pk, _ct) in PQ_KEMS.items():
+            sk = P.kem_priv[kid].generate()
+            ss, ct = sk.public_key().encapsulate()
+            assert sk.decapsulate(ct) == ss and len(ss) == 32, name
+            bad = bytearray(ct)
+            bad[0] ^= 1
+            assert sk.decapsulate(bytes(bad)) != ss, name + " (módosított rejtjelezett kulcs)"
+            done.append(f"{name}: kulcsgenerálás, kulcsegységesítés, módosítás-elutasítás")
+        a = P.Argon2id(salt=b"\x01" * 16, length=32, iterations=1, lanes=1, memory_cost=64).derive(b"x")
+        b = P.Argon2id(salt=b"\x02" * 16, length=32, iterations=1, lanes=1, memory_cost=64).derive(b"x")
+        assert a != b and len(a) == 32, "Argon2id"
+        done.append("Argon2id: működik, a só befolyásolja az eredményt")
+    except AssertionError as e:
+        raise PqError(f"A kriptográfiai önteszt sikertelen ({e}): a modult nem szabad használni.")
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A kriptográfiai önteszt hibával leállt ({type(e).__name__}).")
+    return done
+
+
+def pq_status():
+    """A modul állapota a felülethez (soha nem dob kivételt)."""
+    try:
+        P = pq_crypto()
+        checks = pq_selftest()
+        return {"ok": True, "version": P.version, "checks": checks, "msg": ""}
+    except PqError as e:
+        return {"ok": False, "version": "", "checks": [], "msg": str(e)}
+
+
+# -- a rögzített modul telepítése (rendszergazdai művelet)
+def pq_wheel_plan():
+    import platform
+    arch = platform.machine()
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    if arch not in ("x86_64", "aarch64"):
+        raise RuntimeError(f"Ezen a processzorarchitektúrán ({arch}) nincs rögzített telepítőcsomag.")
+    try:
+        return [PQ_PINS[f"cryptography|{arch}|"], PQ_PINS[f"cffi|{arch}|{tag}"]]
+    except KeyError:
+        raise RuntimeError(f"Ehhez a Python-verzióhoz ({sys.version_info.major}.{sys.version_info.minor}) nincs rögzített telepítőcsomag.")
+
+
+def pq_download(url, sha, size, dest_file):
+    """Letöltés csak a PyPI fájlszerveréről, a rögzített méret és SHA-256 ellenőrzésével."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.hostname != "files.pythonhosted.org":
+        raise RuntimeError("A letöltés csak a files.pythonhosted.org HTTPS-címéről engedélyezett.")
+    h, total = hashlib.sha256(), 0
+    req = urllib.request.Request(url, headers={"User-Agent": APP_NAME + "-pqsetup"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest_file, "wb") as out:
+        while True:
+            part = r.read(65536)
+            if not part:
+                break
+            total += len(part)
+            if total > size:
+                raise RuntimeError("A letöltött fájl nagyobb a vártnál, elutasítom.")
+            h.update(part)
+            out.write(part)
+    if total != size or h.hexdigest() != sha:
+        raise RuntimeError("A letöltött csomag ellenőrző összege nem egyezik a rögzítettel: nem telepítem.")
+
+
+def pq_extract_wheel(path, dest):
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            name = info.filename
+            parts = name.split("/")
+            if name.startswith("/") or ".." in parts or "\\" in name or ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise RuntimeError("A csomag gyanús elérési utat vagy szimbolikus linket tartalmaz.")
+            target = os.path.join(dest, *parts)
+            if info.is_dir():
+                os.makedirs(target, mode=0o755, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 65536)
+            os.chmod(target, 0o755 if name.endswith(".so") or ".so." in name else 0o644)
+
+
+def op_pq_setup(r):
+    import tempfile
+    plan = pq_wheel_plan()
+    dest = PQ_LIB
+    work = tempfile.mkdtemp(prefix="pqsetup-", dir=LIBDIR if os.path.isdir(LIBDIR) else None)
+    try:
+        new = os.path.join(work, "pqlib")
+        os.makedirs(new, mode=0o755)
+        for url, sha, size in plan:
+            f = os.path.join(work, os.path.basename(urllib.parse.urlsplit(url).path))
+            hlog(f"Letöltés és ellenőrzés: {os.path.basename(f)}")
+            pq_download(url, sha, size, f)
+            pq_extract_wheel(f, new)
+        hlog("A telepített modul ellenőrzése…")
+        code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                "from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey as K\n"
+                "k = K.generate(); s, c = k.public_key().encapsulate(); assert k.decapsulate(c) == s\n"
+                "import cryptography; print(cryptography.__version__)\n")
+        p = subprocess.run([sys.executable, "-c", code, new], capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            raise RuntimeError("A telepített modul önellenőrzése sikertelen: " + p.stderr.strip()[-200:])
+        os.chmod(new, 0o755)
+        old = dest + ".old"
+        if os.path.exists(dest):
+            if os.path.exists(old):
+                shutil.rmtree(old)
+            os.rename(dest, old)
+        os.rename(new, dest)
+        shutil.rmtree(old, ignore_errors=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return f"A posztkvantum modul telepítve (cryptography {p.stdout.strip()}). A program újraindítása után használható."
+
+
+# -- atomi fájl- és mappaműveletek
+class PqAtomicFile:
+    """Ideiglenes fájlba ír (azonos mappában, 0600), és csak a sikeres lezárás után kerül a végleges helyére."""
+
+    def __init__(self, path, mode=0o600, overwrite=False):
+        import tempfile
+        self.path, self.overwrite, self.state = path, overwrite, "open"
+        parent = os.path.dirname(path)
+        if not os.path.isdir(parent):
+            raise PqError("A célmappa nem létezik.")
+        if not overwrite and os.path.lexists(path):
+            raise PqError("A célfájl már létezik, a program nem ír felül meglévő fájlt.")
+        try:
+            fd, self.tmp = tempfile.mkstemp(prefix=".pqenc-", suffix=".tmp", dir=parent)
+            os.fchmod(fd, mode)
+            self.f = os.fdopen(fd, "wb")
+        except OSError as e:
+            raise PqError(f"A célmappába nem lehet írni: {e.strerror or e}")
+
+    def write(self, data):
+        try:
+            return self.f.write(data)
+        except OSError as e:
+            raise PqError(f"Írási hiba: {e.strerror or e}")
+
+    def commit(self):
+        try:
+            self.f.flush()
+            os.fsync(self.f.fileno())
+            self.f.close()
+            if self.overwrite:
+                os.replace(self.tmp, self.path)
+            else:
+                try:
+                    os.link(self.tmp, self.path)           # létrehozás, felülírás nélkül (atomi)
+                except FileExistsError:
+                    raise PqError("A célfájl közben létrejött, a program nem ír felül meglévő fájlt.")
+                except OSError:                            # a fájlrendszer nem támogatja a linkelést
+                    if os.path.lexists(self.path):
+                        raise PqError("A célfájl már létezik, a program nem ír felül meglévő fájlt.")
+                    os.replace(self.tmp, self.path)
+                    self.tmp = None
+                if self.tmp:
+                    os.unlink(self.tmp)
+                    self.tmp = None
+            self.state = "done"
+            try:
+                dfd = os.open(os.path.dirname(self.path), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except OSError as e:
+            self.abort()
+            raise PqError(f"A fájl lezárása nem sikerült: {e.strerror or e}")
+
+    def abort(self):
+        if self.state == "open":
+            self.state = "aborted"
+            try:
+                self.f.close()
+            except OSError:
+                pass
+        if self.tmp:
+            try:
+                os.unlink(self.tmp)
+            except OSError:
+                pass
+            self.tmp = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, et, ev, tb):
+        if et is not None:
+            self.abort()
+        return False
+
+
+# -- darabolt, hitelesített adatfolyam (AES-256-GCM; blokkonként 11 bájtos számláló + 1 bájtos "utolsó" jelző)
+class PqWriter:
+    def __init__(self, sink, P, key, aad, chunk, progress=None, cancel=None):
+        self.sink, self.aead, self.aad, self.chunk = sink, P.AESGCM(key), aad, chunk
+        self.buf, self.n, self.progress, self.cancel, self.done, self.closed = bytearray(), 0, progress, cancel, 0, False
+
+    def _emit(self, data, final):
+        if self.cancel is not None and self.cancel.is_set():
+            raise PqError("A művelet megszakítva.")
+        if self.n >= (1 << 40):
+            raise PqError("Túl sok adatblokk.")
+        nonce = self.n.to_bytes(11, "big") + (b"\x01" if final else b"\x00")
+        try:
+            self.sink.write(self.aead.encrypt(nonce, bytes(data), self.aad))
+        except PqError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise PqError(f"A titkosítás hibával leállt ({type(e).__name__}).")
+        self.n += 1
+        self.done += len(data)
+        if self.progress:
+            self.progress(self.done)
+
+    def write(self, data):
+        self.buf += data
+        while len(self.buf) > self.chunk:                  # az utolsó blokkot csak a lezáráskor jelöljük
+            self._emit(self.buf[:self.chunk], False)
+            del self.buf[:self.chunk]
+        return len(data)
+
+    def close(self):
+        if not self.closed:
+            self._emit(bytes(self.buf), True)
+            self.buf.clear()
+            self.closed = True
+
+
+class PqReader:
+    def __init__(self, src, P, key, aad, chunk, progress=None, cancel=None):
+        self.src, self.P, self.aead, self.aad, self.chunk = src, P, P.AESGCM(key), aad, chunk
+        self.ctsize, self.n, self.buf, self.eof, self.carry = chunk + 16, 0, b"", False, b""
+        self.progress, self.cancel, self.done = progress, cancel, 0
+
+    def _take(self, n):
+        data, self.carry = self.carry, b""
+        while len(data) < n:
+            part = self.src.read(n - len(data))
+            if not part:
+                break
+            data += part
+        return data
+
+    def _next(self):
+        if self.cancel is not None and self.cancel.is_set():
+            raise PqError("A művelet megszakítva.")
+        try:
+            block = self._take(self.ctsize)
+        except OSError as e:
+            raise PqError(f"Olvasási hiba: {e.strerror or e}")
+        if len(block) < 16:
+            raise PqError("A fájl csonka: hiányzik az adatfolyam vége.")
+        final = len(block) < self.ctsize
+        if not final:
+            nxt = self.src.read(1)
+            if nxt:
+                self.carry = nxt
+            else:
+                final = True
+        nonce = self.n.to_bytes(11, "big") + (b"\x01" if final else b"\x00")
+        try:
+            pt = self.aead.decrypt(nonce, block, self.aad)
+        except self.P.InvalidTag:
+            raise PqError(f"Sérült, módosított vagy csonka adat a(z) {self.n + 1}. blokknál: a fájl nem fogadható el.")
+        except Exception as e:  # noqa: BLE001
+            raise PqError(f"A visszafejtés hibával leállt ({type(e).__name__}).")
+        self.n += 1
+        self.eof = final
+        self.done += len(pt)
+        if self.progress:
+            self.progress(self.done)
+        return pt
+
+    def read(self, size=-1):
+        while not self.eof and (size < 0 or len(self.buf) < size):
+            self.buf += self._next()
+        if size < 0:
+            out, self.buf = self.buf, b""
+        else:
+            out, self.buf = self.buf[:size], self.buf[size:]
+        return out
+
+    def drain(self):
+        """A maradék adatfolyam végigolvasása és ellenőrzése (a hitelesítés csak az utolsó blokkal teljes)."""
+        while not self.eof:
+            self._next()
+        self.buf = b""
+
+
+# -- kulcsfájlok
+PQ_LABEL_PUB, PQ_LABEL_PRIV = "PQENC PUBLIC KEY", "PQENC ENCRYPTED PRIVATE KEY"
+
+
+class _Rd:
+    def __init__(self, b):
+        self.b, self.i = b, 0
+
+    def take(self, n):
+        if n < 0 or self.i + n > len(self.b):
+            raise PqError("A fájl sérült vagy csonka.")
+        v = self.b[self.i:self.i + n]
+        self.i += n
+        return v
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u16(self):
+        return int.from_bytes(self.take(2), "big")
+
+    def u32(self):
+        return int.from_bytes(self.take(4), "big")
+
+
+def pq_armor(label, raw):
+    b64 = base64.b64encode(raw).decode()
+    return f"-----BEGIN {label}-----\n" + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + f"\n-----END {label}-----\n"
+
+
+def pq_dearmor(text, label):
+    m = re.fullmatch(rf"\s*-----BEGIN {re.escape(label)}-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END {re.escape(label)}-----\s*", text)
+    if not m:
+        raise PqError("Ez nem a várt típusú kulcsfájl.")
+    try:
+        return base64.b64decode("".join(m.group(1).split()), validate=True)
+    except ValueError:
+        raise PqError("A kulcsfájl tartalma sérült (érvénytelen kódolás).")
+
+
+def pq_read_small(path, limit=65536):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
+    except OSError as e:
+        raise PqError(f"A fájl nem olvasható: {e.strerror or e}")
+    if len(data) > limit:
+        raise PqError("A fájl túl nagy ahhoz, hogy kulcsfájl legyen.")
+    try:
+        return data.decode("ascii")
+    except UnicodeDecodeError:
+        raise PqError("Ez nem szöveges kulcsfájl.")
+
+
+def pq_fp(kem_id, pk):
+    return hashlib.sha256(b"PQENC-v1/key\x00" + kem_id.to_bytes(2, "big") + pk).digest()
+
+
+def pq_fp_text(fp):
+    h = fp.hex().upper()[:32]
+    return " ".join(h[i:i + 4] for i in range(0, 32, 4))
+
+
+def pq_check_password(pw, minlen=PQ_MIN_PASS):
+    if not isinstance(pw, str) or not pw:
+        raise PqError("Add meg a jelszót.")
+    if len(pw) < minlen:
+        raise PqError(f"A jelszó legalább {minlen} karakter legyen (hosszú, könnyen megjegyezhető mondat ajánlott).")
+    if len(pw.encode("utf-8")) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in pw):
+        raise PqError("A jelszó legfeljebb 1024 bájt lehet, vezérlőkarakter nélkül.")
+
+
+def pq_derive_pw(P, pw, salt, m, i, p):
+    import unicodedata
+    if not (1024 <= m <= PQ_ARGON_CAP["m"] and 1 <= i <= PQ_ARGON_CAP["i"] and 1 <= p <= PQ_ARGON_CAP["p"]):
+        raise PqError("A fájl a megengedettnél nagyobb jelszó-költséget kér, elutasítom.")
+    pb = bytearray(unicodedata.normalize("NFKC", pw).encode("utf-8"))
+    try:
+        return P.Argon2id(salt=salt, length=32, iterations=i, lanes=p, memory_cost=m).derive(bytes(pb))
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A jelszóból kulcsot képezni nem sikerült ({type(e).__name__}).")
+    finally:
+        pq_wipe(pb)
+
+
+def pq_key_head(kind, kem_id, pk, name):
+    nb = name.encode("utf-8")
+    return (PQ_KEY_MAGIC + bytes([PQ_KEY_VERSION, kind]) + kem_id.to_bytes(2, "big") + (0).to_bytes(2, "big")
+            + len(pk).to_bytes(2, "big") + pk + bytes([len(nb)]) + nb)
+
+
+def pq_key_parse(raw, want_kind):
+    import hmac as hmac_std
+    if len(raw) < 64:
+        raise PqError("A kulcsfájl sérült vagy csonka.")
+    body, chk = raw[:-32], raw[-32:]
+    if not hmac_std.compare_digest(hashlib.sha256(body).digest(), chk):
+        raise PqError("A kulcsfájl sérült (az ellenőrző összeg nem egyezik).")
+    r = _Rd(body)
+    if r.take(4) != PQ_KEY_MAGIC:
+        raise PqError("Ez nem kulcsfájl.")
+    if r.u8() != PQ_KEY_VERSION:
+        raise PqError("A kulcsfájl formátumverziója ismeretlen: újabb programverzió kell hozzá.")
+    if r.u8() != want_kind:
+        raise PqError("Nem a várt típusú kulcs (nyilvános/titkos).")
+    kem_id = r.u16()
+    if kem_id not in PQ_KEMS:
+        raise PqError("A kulcs ismeretlen algoritmusú.")
+    r.take(r.u16())                                       # kiterjesztések: az ismeretleneket kihagyjuk (a checksum védi)
+    pk_len = r.u16()
+    if pk_len != PQ_KEMS[kem_id][1]:
+        raise PqError("A nyilvános kulcs mérete hibás.")
+    pk = r.take(pk_len)
+    try:
+        name = r.take(r.u8()).decode("utf-8")
+    except UnicodeDecodeError:
+        raise PqError("A kulcs neve hibás.")
+    info = {"kem_id": kem_id, "kem": PQ_KEMS[kem_id][0], "pk": pk, "name": name, "fp": pq_fp(kem_id, pk)}
+    if want_kind == 1:
+        if r.i != len(body):
+            raise PqError("A nyilvános kulcsfájl végén ismeretlen adat van.")
+        return info
+    if r.u8() != 1:
+        raise PqError("A kulcsfájl ismeretlen jelszóvédelmi eljárást használ.")
+    info["m"], info["i"], info["p"] = r.u32(), r.u32(), r.u8()
+    if r.u8() != 16:
+        raise PqError("A kulcsfájl sója hibás.")
+    info["salt"] = r.take(16)
+    if r.u8() != 1:
+        raise PqError("A kulcsfájl ismeretlen titkosítást használ.")
+    info["nonce"] = r.take(12)
+    info["aad"] = body[:r.i]
+    ct_len = r.u16()
+    if ct_len != 64 + 16:
+        raise PqError("A titkos kulcs mérete hibás.")
+    info["ct"] = r.take(ct_len)
+    if r.i != len(body):
+        raise PqError("A titkos kulcsfájl végén ismeretlen adat van.")
+    return info
+
+
+def pq_read_pub(path):
+    return pq_key_parse(pq_dearmor(pq_read_small(path), PQ_LABEL_PUB), 1)
+
+
+def pq_read_priv_info(path):
+    return pq_key_parse(pq_dearmor(pq_read_small(path), PQ_LABEL_PRIV), 2)
+
+
+def pq_seal_private(P, info_head, seed, password):
+    salt, nonce = os.urandom(16), os.urandom(12)
+    key = pq_derive_pw(P, password, salt, PQ_ARGON["m"], PQ_ARGON["i"], PQ_ARGON["p"])
+    head = (info_head + bytes([1]) + PQ_ARGON["m"].to_bytes(4, "big") + PQ_ARGON["i"].to_bytes(4, "big")
+            + bytes([PQ_ARGON["p"], 16]) + salt + bytes([1]) + nonce)
+    try:
+        ct = P.AESGCM(key).encrypt(nonce, bytes(seed), head)
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A titkos kulcs védelme nem sikerült ({type(e).__name__}).")
+    body = head + len(ct).to_bytes(2, "big") + ct
+    return body + hashlib.sha256(body).digest()
+
+
+def pq_generate(kem_id, name, password, priv_path, pub_path, log=None):
+    P = pq_crypto()
+    if kem_id not in PQ_KEMS:
+        raise PqError("Ismeretlen algoritmus.")
+    name = (name or "").strip()
+    if not name or len(name.encode("utf-8")) > 200 or any(ord(c) < 32 for c in name):
+        raise PqError("Adj a kulcsnak nevet (legfeljebb 200 bájt, vezérlőkarakter nélkül).")
+    pq_check_password(password)
+    priv_path, pub_path = os.path.abspath(priv_path), os.path.abspath(pub_path)
+    if priv_path == pub_path:
+        raise PqError("A titkos és a nyilvános kulcs különböző fájl legyen.")
+    for p in (priv_path, pub_path):
+        if os.path.lexists(p):
+            raise PqError(f"Ez a fájl már létezik, a program nem írja felül: {os.path.basename(p)}")
+    seed = bytearray()
+    try:
+        try:
+            sk = P.kem_priv[kem_id].generate()
+            pk = sk.public_key().public_bytes_raw()
+            seed = bytearray(sk.private_bytes_raw())
+        except Exception as e:  # noqa: BLE001
+            raise PqError(f"A kulcsgenerálás nem sikerült ({type(e).__name__}).")
+        raw_priv = pq_seal_private(P, pq_key_head(2, kem_id, pk, name), seed, password)
+        pub_body = pq_key_head(1, kem_id, pk, name)
+        raw_pub = pub_body + hashlib.sha256(pub_body).digest()
+        with PqAtomicFile(priv_path, 0o600) as f:
+            f.write(pq_armor(PQ_LABEL_PRIV, raw_priv).encode("ascii"))
+            f.commit()
+        try:
+            with PqAtomicFile(pub_path, 0o644) as f:
+                f.write(pq_armor(PQ_LABEL_PUB, raw_pub).encode("ascii"))
+                f.commit()
+        except PqError:
+            try:
+                os.unlink(priv_path)                      # félkész kulcspár nem maradhat
+            except OSError:
+                pass
+            raise
+    finally:
+        pq_wipe(seed)
+    if log:
+        log(f"Kulcspár létrehozva: {PQ_KEMS[kem_id][0]}")
+    return {"kem": PQ_KEMS[kem_id][0], "fp": pq_fp(kem_id, pk), "name": name}
+
+
+def pq_unlock(path, password):
+    P = pq_crypto()
+    info = pq_read_priv_info(path)
+    key = pq_derive_pw(P, password or "", info["salt"], info["m"], info["i"], info["p"])
+    try:
+        seed = P.AESGCM(key).decrypt(info["nonce"], info["ct"], info["aad"])
+    except P.InvalidTag:
+        raise PqError("Hibás jelszó, vagy a kulcsfájl sérült vagy módosított.")
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A titkos kulcs feloldása nem sikerült ({type(e).__name__}).")
+    try:
+        sk = P.kem_priv[info["kem_id"]].from_seed_bytes(seed)
+        if sk.public_key().public_bytes_raw() != info["pk"]:
+            raise PqError("A kulcsfájl belső ellenőrzése sikertelen (a titkos és a nyilvános kulcs nem illik össze).")
+    except PqError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A titkos kulcs betöltése nem sikerült ({type(e).__name__}).")
+    return info, sk
+
+
+def pq_change_password(path, old, new, log=None):
+    P = pq_crypto()
+    info, sk = pq_unlock(path, old)
+    pq_check_password(new)
+    seed = bytearray(sk.private_bytes_raw())
+    try:
+        raw = pq_seal_private(P, pq_key_head(2, info["kem_id"], info["pk"], info["name"]), seed, new)
+    finally:
+        pq_wipe(seed)
+    with PqAtomicFile(os.path.abspath(path), 0o600, overwrite=True) as f:
+        f.write(pq_armor(PQ_LABEL_PRIV, raw).encode("ascii"))
+        f.commit()
+    if log:
+        log("A titkos kulcs jelszava megváltozott.")
+
+
+# -- a titkosított fájl fejléce (verziózott, bővíthető; a pontos bájtokat HMAC védi)
+def _pq_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("ismétlődő kulcs")
+        d[k] = v
+    return d
+
+
+def _pq_b64(s, n=None):
+    if not isinstance(s, str):
+        raise PqError("A fájl fejléce hibás.")
+    try:
+        b = base64.b64decode(s, validate=True)
+    except ValueError:
+        raise PqError("A fájl fejléce hibás (kódolás).")
+    if n is not None and len(b) != n:
+        raise PqError("A fájl fejléce hibás (mezőméret).")
+    return b
+
+
+def pq_parse_header(hb):
+    try:
+        h = json.loads(hb.decode("utf-8"), object_pairs_hook=_pq_dups)
+    except (UnicodeDecodeError, ValueError):
+        raise PqError("A fájl fejléce hibás vagy sérült.")
+    if not isinstance(h, dict) or h.get("v") != PQ_FILE_VERSION:
+        raise PqError("A fájl fejlécének verziója nem egyezik a fájlformátum-verzióval.")
+    crit = h.get("crit", [])
+    if not isinstance(crit, list) or any(c not in PQ_CRITICAL_SUPPORTED for c in crit):
+        raise PqError("A fájl olyan szolgáltatást használ, amelyet ez a programverzió nem ismer: újabb verzió kell hozzá.")
+    if h.get("payload") not in ("file", "tar") or h.get("aead") != "AES-256-GCM":
+        raise PqError("A fájl ismeretlen tartalom- vagy titkosítási módot használ.")
+    chunk = h.get("chunk")
+    if not isinstance(chunk, int) or isinstance(chunk, bool) or not PQ_MIN_CHUNK <= chunk <= PQ_MAX_CHUNK:
+        raise PqError("A fájl blokkmérete érvénytelen.")
+    out = {"payload": h["payload"], "chunk": chunk, "nonce": _pq_b64(h.get("nonce"), 16), "recipients": [], "password": None}
+    recs = h.get("recipients", [])
+    if not isinstance(recs, list) or len(recs) > 64:
+        raise PqError("A fájl címzettlistája hibás.")
+    for s in recs:
+        if not isinstance(s, dict) or s.get("t") != "ML-KEM":
+            continue                                       # ismeretlen, nem kritikus címzetttípus: kihagyjuk
+        kem_id = {v[0]: k for k, v in PQ_KEMS.items()}.get(s.get("kem"))
+        if kem_id is None:
+            continue
+        out["recipients"].append({"kem": s["kem"], "kem_id": kem_id, "kid": _pq_b64(s.get("kid"), 8),
+                                  "ct": _pq_b64(s.get("ct"), PQ_KEMS[kem_id][2]), "wn": _pq_b64(s.get("wn"), 12),
+                                  "wk": _pq_b64(s.get("wk"), 48)})
+    ps = h.get("password")
+    if ps is not None:
+        if not isinstance(ps, dict) or ps.get("t") != "argon2id":
+            raise PqError("A fájl ismeretlen jelszóvédelmet használ.")
+        try:
+            m, i, p = int(ps["m"]), int(ps["i"]), int(ps["p"])
+        except (KeyError, TypeError, ValueError):
+            raise PqError("A fájl jelszóvédelmi adatai hibásak.")
+        out["password"] = {"m": m, "i": i, "p": p, "salt": _pq_b64(ps.get("salt"), 16), "wn": _pq_b64(ps.get("wn"), 12),
+                           "wk": _pq_b64(ps.get("wk"), 48)}
+    if not out["recipients"] and out["password"] is None:
+        raise PqError("A fájlban nincs a program által ismert címzett vagy jelszó.")
+    return out
+
+
+def pq_read_header(f):
+    def need(n):
+        data = f.read(n)
+        if len(data) != n:
+            raise PqError("A fájl csonka: a fejléc nem teljes.")
+        return data
+    try:
+        if need(6) != PQ_FILE_MAGIC:
+            raise PqError("Ez nem PQENC titkosított fájl.")
+        ver = int.from_bytes(need(2), "big")
+        if ver != PQ_FILE_VERSION:
+            raise PqError(f"Ez a fájl újabb formátumverzióval készült ({ver}): frissítsd a programot.")
+        hl = int.from_bytes(need(4), "big")
+        if not 2 <= hl <= PQ_MAX_HEADER:
+            raise PqError("A fájl fejlécének mérete érvénytelen.")
+        hb, mac = need(hl), need(32)
+    except OSError as e:
+        raise PqError(f"Olvasási hiba: {e.strerror or e}")
+    h = pq_parse_header(hb)
+    h["raw"], h["mac"] = hb, mac
+    return h
+
+
+def pq_inspect(path):
+    """Fejlécadatok megjelenítéshez. FIGYELEM: a fejléc hitelességét csak a kulcs ismeretében lehet ellenőrizni."""
+    try:
+        with open(os.path.abspath(path), "rb") as f:
+            h = pq_read_header(f)
+    except OSError as e:
+        raise PqError(f"A fájl nem olvasható: {e.strerror or e}")
+    return {"payload": h["payload"], "chunk": h["chunk"], "password": h["password"] is not None,
+            "recipients": [{"kem": r["kem"], "kid": r["kid"].hex().upper()} for r in h["recipients"]]}
+
+
+def pq_wrap(P, fk, wrapkey, nonce16, label):
+    wn = os.urandom(12)
+    try:
+        return wn, P.AESGCM(wrapkey).encrypt(wn, bytes(fk), b"PQENC-v1/wrap/" + label + b"\x00" + nonce16)
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A fájlkulcs védelme nem sikerült ({type(e).__name__}).")
+
+
+def pq_kem_wrapkey(P, ss, fp, ct):
+    return pq_hkdf(P, ss, None, b"PQENC-v1/wrap/kem\x00" + fp + hashlib.sha256(ct).digest())
+
+
+def pq_keys(P, fk, nonce):
+    return (pq_hkdf(P, bytes(fk), nonce, b"PQENC-v1/header"), pq_hkdf(P, bytes(fk), nonce, b"PQENC-v1/payload"))
+
+
+def pq_mac(P, hkey, hb):
+    h = P.hmac.HMAC(hkey, P.hashes.SHA256())
+    h.update(hb)
+    return h.finalize()
+
+
+def pq_tree_size(path):
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for n in files:
+            try:
+                total += os.lstat(os.path.join(root, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def pq_tar_write(src_dir, writer, log=None):
+    import tarfile
+    skipped = []
+
+    def flt(ti):
+        if not (ti.isfile() or ti.isdir() or ti.issym()):
+            skipped.append(ti.name)
+            return None                                     # eszközfájl, socket, FIFO: nem kerül az archívumba
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = ""
+        ti.mode &= 0o777                                   # setuid/setgid nem őrződik meg
+        return ti
+    try:
+        with tarfile.open(fileobj=writer, mode="w|") as tar:
+            tar.add(src_dir, arcname=os.path.basename(os.path.normpath(src_dir)), filter=flt)
+    except OSError as e:
+        raise PqError(f"A mappa beolvasása nem sikerült: {e.strerror or e}")
+    if skipped and log:
+        log(f"{len(skipped)} különleges fájl (eszköz, socket, FIFO) kimaradt az archívumból.")
+
+
+def pq_untar(reader, tmpdir):
+    import tarfile
+    if not hasattr(tarfile, "data_filter"):
+        raise PqError("Ez a Python-verzió nem támogatja a biztonságos kicsomagolást: frissítsd a Pythont.")
+    tops = set()
+    try:
+        with tarfile.open(fileobj=reader, mode="r|") as tar:
+            for m in tar:
+                parts = m.name.split("/")
+                if m.name.startswith("/") or ".." in parts or m.isdev() or m.name in ("", "."):
+                    raise PqError("Az archívum veszélyes vagy érvénytelen elemet tartalmaz, ezért nem csomagolom ki.")
+                tops.add(parts[0])
+                if len(tops) > 1:
+                    raise PqError("Az archívum nem egyetlen mappát tartalmaz, ezért nem csomagolom ki.")
+                tar.extract(m, path=tmpdir, filter="data")
+    except tarfile.TarError:
+        raise PqError("A visszafejtett mappa-archívum hibás.")
+    reader.drain()                                          # a hitelesítés az utolsó blokkal válik teljessé
+    if len(tops) != 1:
+        raise PqError("A visszafejtett archívum üres vagy érvénytelen.")
+    return tops.pop()
+
+
+def pq_encrypt(src, out, recipients=(), password=None, progress=None, log=None, cancel=None, overwrite=False):
+    """Fájl vagy mappa titkosítása egy vagy több ML-KEM címzettnek és/vagy jelszóval. Visszatérés: a kimeneti fájl."""
+    P = pq_crypto()
+    src, out = os.path.abspath(src), os.path.abspath(out)
+    if not os.path.exists(src):
+        raise PqError("A titkosítandó fájl vagy mappa nem található.")
+    is_dir = os.path.isdir(src)
+    if not is_dir and not os.path.isfile(src):
+        raise PqError("Csak fájl vagy mappa titkosítható.")
+    if is_dir and (out + os.sep).startswith(src.rstrip(os.sep) + os.sep):
+        raise PqError("A kimeneti fájl nem lehet a titkosítandó mappán belül.")
+    if not recipients and not password:
+        raise PqError("Adj meg legalább egy címzettet (nyilvános kulcsot) vagy egy jelszót.")
+    if password:
+        pq_check_password(password)
+    uniq, seen = [], set()
+    for r in recipients:
+        if r["fp"] not in seen:
+            seen.add(r["fp"])
+            uniq.append(r)
+    total, chunk = pq_tree_size(src), PQ_CHUNK
+    cb = (lambda done: progress(done, total)) if progress else None
+    fk, nonce = bytearray(os.urandom(32)), os.urandom(16)
+    try:
+        stanzas = []
+        for r in uniq:
+            try:
+                pub = P.kem_pub[r["kem_id"]].from_public_bytes(r["pk"])
+                ss, ct = pub.encapsulate()
+            except Exception as e:  # noqa: BLE001
+                raise PqError(f"A(z) {r['name']} nevű kulcshoz nem sikerült kulcsot egyeztetni ({type(e).__name__}).")
+            wn, wk = pq_wrap(P, fk, pq_kem_wrapkey(P, ss, r["fp"], ct), nonce, b"kem")
+            stanzas.append({"t": "ML-KEM", "kem": r["kem"], "kid": base64.b64encode(r["fp"][:8]).decode(),
+                            "ct": base64.b64encode(ct).decode(), "wn": base64.b64encode(wn).decode(),
+                            "wk": base64.b64encode(wk).decode()})
+        header = {"v": PQ_FILE_VERSION, "payload": "tar" if is_dir else "file", "aead": "AES-256-GCM", "chunk": chunk,
+                  "nonce": base64.b64encode(nonce).decode(), "crit": [], "recipients": stanzas}
+        if password:
+            salt = os.urandom(16)
+            key = pq_derive_pw(P, password, salt, PQ_ARGON["m"], PQ_ARGON["i"], PQ_ARGON["p"])
+            wn, wk = pq_wrap(P, fk, key, nonce, b"password")
+            header["password"] = {"t": "argon2id", **PQ_ARGON, "salt": base64.b64encode(salt).decode(),
+                                  "wn": base64.b64encode(wn).decode(), "wk": base64.b64encode(wk).decode()}
+        hb = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        hkey, pkey = pq_keys(P, fk, nonce)
+        mac = pq_mac(P, hkey, hb)
+        with PqAtomicFile(out, 0o644, overwrite) as af:
+            af.write(PQ_FILE_MAGIC + PQ_FILE_VERSION.to_bytes(2, "big") + len(hb).to_bytes(4, "big") + hb + mac)
+            w = PqWriter(af, P, pkey, mac, chunk, cb, cancel)
+            if is_dir:
+                pq_tar_write(src, w, log)
+            else:
+                try:
+                    with open(src, "rb") as f:
+                        while True:
+                            block = f.read(chunk)
+                            if not block:
+                                break
+                            w.write(block)
+                except OSError as e:
+                    raise PqError(f"A forrásfájl olvasása nem sikerült: {e.strerror or e}")
+            w.close()
+            af.commit()
+    except PqError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A titkosítás váratlan hibával leállt ({type(e).__name__}).")
+    finally:
+        pq_wipe(fk)
+    if log:
+        log("A titkosítás kész: " + os.path.basename(out))
+    return out
+
+
+def pq_recover_filekey(P, h, priv_path, key_password, file_password):
+    aadlabel = lambda lab: b"PQENC-v1/wrap/" + lab + b"\x00" + h["nonce"]
+    if priv_path:
+        info, sk = pq_unlock(priv_path, key_password)
+        cands = [s for s in h["recipients"] if s["kem"] == info["kem"] and s["kid"] == info["fp"][:8]]
+        if not cands:
+            raise PqError("A fájl nem ehhez a kulcshoz van titkosítva (a címzettek között nincs ez a kulcs).")
+        for s in cands:
+            try:
+                ss = sk.decapsulate(s["ct"])
+                wk = pq_kem_wrapkey(P, ss, info["fp"], s["ct"])
+                return bytearray(P.AESGCM(wk).decrypt(s["wn"], s["wk"], aadlabel(b"kem")))
+            except Exception:  # noqa: BLE001  (InvalidTag, ValueError): a következő címzett-bejegyzés
+                continue
+        raise PqError("A kulccsal nem sikerült feloldani a fájlt: a fejléc sérült vagy módosított.")
+    if file_password is not None:
+        ps = h["password"]
+        if ps is None:
+            raise PqError("A fájl nincs jelszóval védve: használj kulcsfájlt.")
+        key = pq_derive_pw(P, file_password, ps["salt"], ps["m"], ps["i"], ps["p"])
+        try:
+            return bytearray(P.AESGCM(key).decrypt(ps["wn"], ps["wk"], aadlabel(b"password")))
+        except P.InvalidTag:
+            raise PqError("Hibás jelszó, vagy a fájl fejléce sérült vagy módosított.")
+    raise PqError("Adj meg kulcsfájlt vagy jelszót.")
+
+
+def pq_decrypt(src, target, priv_path=None, key_password=None, file_password=None, overwrite=False,
+               progress=None, log=None, cancel=None):
+    """Visszafejtés. Fájl esetén a target a kimeneti fájl, mappa-archívum esetén a célmappa. Visszatér: a létrejött elérési út."""
+    import hmac as hmac_std
+    import tempfile
+    P = pq_crypto()
+    src, target = os.path.abspath(src), os.path.abspath(target)
+    try:
+        total = os.path.getsize(src)
+        f = open(src, "rb")
+    except OSError as e:
+        raise PqError(f"A titkosított fájl nem olvasható: {e.strerror or e}")
+    cb = (lambda done: progress(done, total)) if progress else None
+    fk = bytearray()
+    try:
+        with f:
+            h = pq_read_header(f)
+            fk = pq_recover_filekey(P, h, priv_path, key_password, file_password)
+            hkey, pkey = pq_keys(P, fk, h["nonce"])
+            if not hmac_std.compare_digest(pq_mac(P, hkey, h["raw"]), h["mac"]):
+                raise PqError("A fájl fejléce módosított vagy sérült: a fájl nem fogadható el.")
+            reader = PqReader(f, P, pkey, h["mac"], h["chunk"], cb, cancel)
+            if h["payload"] == "file":
+                with PqAtomicFile(target, 0o600, overwrite) as af:
+                    while True:
+                        data = reader.read(h["chunk"])
+                        if not data:
+                            break
+                        af.write(data)
+                    reader.drain()
+                    af.commit()
+                result = target
+            else:
+                if not os.path.isdir(target):
+                    raise PqError("A célmappa nem létezik.")
+                tmp = tempfile.mkdtemp(prefix=".pqenc-", dir=target)
+                try:
+                    top = pq_untar(reader, tmp)
+                    final = os.path.join(target, top)
+                    if os.path.lexists(final):
+                        raise PqError(f"A célmappában már van ilyen nevű elem: {top}")
+                    os.rename(os.path.join(tmp, top), final)
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                result = final
+    except PqError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A visszafejtés váratlan hibával leállt ({type(e).__name__}).")
+    finally:
+        pq_wipe(fk)
+    if log:
+        log("A visszafejtés kész, az adatok épségét ellenőriztem.")
+    return result
+
+
 OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremove,
        "chrony": op_chrony, "chrony_ctl": op_chrony_ctl, "time": op_time,
        "wg_list": op_wg_list, "wg_save": op_wg_save, "wg_up": op_wg_up, "wg_down": op_wg_down,
@@ -4108,7 +5087,8 @@ OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremov
        "gd_prepare": op_gd_prepare, "pc_apply": op_pc_apply, "pc_status": op_pc_status,
        "timer_list": op_timer_list, "timer_save": op_timer_save, "timer_template": op_timer_template,
        "timer_cancel": op_timer_cancel,
-       "upd_run": op_upd_run, "upd_mark": op_upd_mark}
+       "upd_run": op_upd_run, "upd_mark": op_upd_mark,
+       "pq_setup": op_pq_setup}
 
 
 def helper_main():
@@ -4125,7 +5105,7 @@ def helper_main():
 
 
 VPN_OPS = ("wg_list", "wg_up", "wg_down")
-FRESH_AUTH_OPS = ("login", "self_update", "self_rollback", "pc_apply", "upd_run")      # ezeknél a művelet mindig új hitelesítést kér (nem használja a már hitelesített segédet)
+FRESH_AUTH_OPS = ("login", "self_update", "self_rollback", "pc_apply", "upd_run", "pq_setup")      # ezeknél a művelet mindig új hitelesítést kér (nem használja a már hitelesített segédet)
 
 
 def vpn_helper_main():
@@ -6046,7 +7026,8 @@ def gui_main(helper=None, run=True):
         def page_crypto(self):
             b = self.mk_page("Titkosítás",
                              "TrueCrypt-kompatibilis titkosított kötetek (fájl-konténer vagy lemez) kezelése a tcplay "
-                             "programmal, valamint fájlok és mappák titkosítása az age programmal.")
+                             "programmal, valamint fájlok és mappák titkosítása az age programmal vagy posztkvantum "
+                             "(ML-KEM) kulcsegységesítéssel.")
             self.pkg_row(b, "tcplay", "A tcplay program a Debian-tárolóból.", "tcplay",
                          [("pkg", {"action": "install", "pkgs": ["tcplay"]})],
                          [("pkg", {"action": "remove", "pkgs": ["tcplay"]})])
@@ -6056,6 +7037,7 @@ def gui_main(helper=None, run=True):
             nb.append_page(self.cr_tab_volumes(), Gtk.Label(label="Kötetek"))
             nb.append_page(self.cr_tab_create(), Gtk.Label(label="Új kötet létrehozása"))
             nb.append_page(self.cr_tab_age(), Gtk.Label(label="Fájl és mappa (age)"))
+            nb.append_page(self.cr_tab_pq(), Gtk.Label(label="Posztkvantum (ML-KEM)"))
             b.pack_start(nb, True, True, 0)
             self.cr_keys = []
             self.cr_reload()
@@ -7736,6 +8718,526 @@ def gui_main(helper=None, run=True):
 
         def upd_after(self, rc, msg, data):
             self.upd_render()
+
+        # ------------------------------------------------ Posztkvantum-titkosítás (ML-KEM + AES-256-GCM)
+        def pq_run(self, title, work):
+            """work(progress, cancel, log) -> üzenet. Folyamatjelzős, megszakítható ablak. Visszatér: {"msg"|"err": ...}."""
+            d, area = self.xp_dialog(title, "crypto", "", "OK")
+            box = Gtk.Box(orientation=V, spacing=10)
+            box.set_border_width(18)
+            lbl = Gtk.Label(label="Folyamatban… A művelet megszakítható, ilyenkor semmilyen részleges fájl nem marad hátra.", xalign=0)
+            lbl.set_line_wrap(True)
+            lbl.set_max_width_chars(58)
+            pb = Gtk.ProgressBar()
+            pb.set_show_text(True)
+            box.pack_start(lbl, False, False, 0)
+            box.pack_start(pb, False, False, 0)
+            area.pack_start(box, True, True, 0)
+            d.show_all()
+            d.get_widget_for_response(Gtk.ResponseType.OK).hide()
+            cancel, result, state, alive = threading.Event(), {}, {"done": 0, "total": 0}, {"v": True}
+
+            def progress(done, total):
+                state["done"], state["total"] = done, total
+
+            def worker():
+                try:
+                    result["msg"] = work(progress, cancel, lambda m: GLib.idle_add(self.log, m))
+                except PqError as e:
+                    result["err"] = str(e)
+                except Exception as e:  # noqa: BLE001
+                    result["err"] = f"Váratlan hiba ({type(e).__name__})."
+
+                def close():
+                    if alive["v"]:
+                        d.response(Gtk.ResponseType.OK)
+                    return False
+                GLib.idle_add(close)
+
+            def tick():
+                if not alive["v"]:
+                    return False
+                if state["total"] > 0:
+                    pb.set_fraction(min(1.0, state["done"] / state["total"]))
+                    pb.set_text(f"{state['done'] / 1048576:.1f} / {state['total'] / 1048576:.1f} MiB")
+                else:
+                    pb.pulse()
+                return True
+            GLib.timeout_add(150, tick)
+            th = threading.Thread(target=worker, daemon=True)
+            th.start()
+            resp = d.run()
+            alive["v"] = False
+            if resp != Gtk.ResponseType.OK:
+                cancel.set()
+                th.join(15)
+            d.destroy()
+            if "msg" not in result and "err" not in result:
+                result["err"] = "A művelet megszakítva."
+            return result
+
+        def pq_report(self, result, ok_prefix=""):
+            if "err" in result:
+                self.say(1, result["err"])
+            else:
+                self.say(0, ok_prefix + result["msg"])
+
+        def cr_tab_pq(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            self.pq_ok = False
+            self.pq_stat = self.lab("A posztkvantum modul állapota: ellenőrzés…")
+            v.pack_start(self.pq_stat, False, False, 0)
+            bar = Gtk.Box(spacing=8)
+            self.pq_b_setup = self.btn("Posztkvantum modul telepítése / frissítése", self.pq_setup)
+            self.pq_b_check = self.btn("Újraellenőrzés (önteszt)", lambda *_: self.pq_refresh())
+            bar.pack_start(self.pq_b_setup, False, False, 0)
+            bar.pack_start(self.pq_b_check, False, False, 0)
+            v.pack_start(bar, False, False, 0)
+            v.pack_start(self.lab("Szabványos ML-KEM (NIST FIPS 203) kulcsegységesítés és AES-256-GCM adattitkosítás. Fájlokat és "
+                                  "mappákat titkosít egy vagy több címzett nyilvános kulcsára és/vagy jelszóval; a nagy fájlokat "
+                                  "darabolva dolgozza fel, a visszafejtés a teljes fájl hitelesítése után hozza létre a kimenetet."),
+                         False, False, 0)
+            nb = Gtk.Notebook()
+            nb.append_page(self.pq_tab_encrypt(), Gtk.Label(label="Titkosítás"))
+            nb.append_page(self.pq_tab_decrypt(), Gtk.Label(label="Visszafejtés"))
+            nb.append_page(self.pq_tab_keys(), Gtk.Label(label="Kulcsok"))
+            nb.append_page(self.pq_tab_info(), Gtk.Label(label="Biztonsági információ"))
+            v.pack_start(nb, True, True, 0)
+            self.pq_recips = []
+            self.pq_refresh()
+            return v
+
+        def pq_refresh(self):
+            self.pq_stat.set_text("A posztkvantum modul állapota: ellenőrzés…")
+
+            def worker():
+                GLib.idle_add(self.pq_apply_status, pq_status())
+            threading.Thread(target=worker, daemon=True).start()
+
+        def pq_apply_status(self, st):
+            self.pq_ok = st["ok"]
+            if st["ok"]:
+                self.pq_stat.set_text(f"● Posztkvantum modul: kész (pyca/cryptography {st['version']}), az önteszt sikeres "
+                                      f"({len(st['checks'])} ellenőrzés: HKDF és AES-256-GCM tesztvektorok, ML-KEM-768/1024, Argon2id).")
+            else:
+                self.pq_stat.set_text("⚠ Posztkvantum modul: " + st["msg"])
+            for w in (self.pq_b_enc, self.pq_b_dec, self.pq_b_gen, self.pq_b_chpw):
+                w.set_sensitive(st["ok"])
+            return False
+
+        def pq_setup(self, *_):
+            if self.confirm("Telepítem a posztkvantum modult?\n\nA program letölti a pyca/cryptography 50.0.2 és a cffi 2.0.0 "
+                            "csomagot a PyPI fájlszerveréről (files.pythonhosted.org), ellenőrzi a beépített SHA-256 összegüket, és "
+                            f"a {PQ_LIB} mappába telepíti. A rendszer saját csomagjait nem módosítja."):
+                self.run_task([("pq_setup", {})], lambda rc, *_: self.pq_after_setup(rc))
+
+        def pq_after_setup(self, rc):
+            self.pq_refresh()
+            if rc == 0:
+                return
+            return
+
+        # --- titkosítás
+        def pq_tab_encrypt(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            v.pack_start(g, False, False, 0)
+            self.pq_e_file = Gtk.RadioButton.new_with_label_from_widget(None, "Fájl")
+            self.pq_e_dir = Gtk.RadioButton.new_with_label_from_widget(self.pq_e_file, "Mappa")
+            kb = Gtk.Box(spacing=14)
+            kb.pack_start(self.pq_e_file, False, False, 0)
+            kb.pack_start(self.pq_e_dir, False, False, 0)
+            g.attach(Gtk.Label(label="Mit titkosítsunk:", xalign=1), 0, 0, 1, 1)
+            g.attach(kb, 1, 0, 1, 1)
+            self.pq_e_src = Gtk.Entry()
+
+            def browse_src(*_):
+                p = self.ag_choose("Titkosítandó " + ("fájl" if self.pq_e_file.get_active() else "mappa"),
+                                   "open" if self.pq_e_file.get_active() else "dir")
+                if p:
+                    self.pq_e_src.set_text(p)
+            row = Gtk.Box(spacing=6)
+            row.pack_start(self.pq_e_src, True, True, 0)
+            row.pack_start(self.btn("Tallózás…", browse_src), False, False, 0)
+            row.set_hexpand(True)
+            g.attach(Gtk.Label(label="Elérési út:", xalign=1), 0, 1, 1, 1)
+            g.attach(row, 1, 1, 1, 1)
+            self.pq_r_store = Gtk.ListStore(str, str, str, str)
+            self.pq_r_tv, rsw = self.pm_list_view(self.pq_r_store, [
+                ("Név", 0, False, False, 0), ("Algoritmus", 1, False, False, 1), ("Ujjlenyomat", 2, False, True, None),
+                ("Fájl", 3, False, True, None)])
+            rsw.set_min_content_height(110)
+            rbox = Gtk.Box(orientation=V, spacing=4)
+            rbox.pack_start(rsw, True, True, 0)
+            rbar = Gtk.Box(spacing=6)
+            rbar.pack_start(self.btn("Nyilvános kulcs hozzáadása…", self.pq_add_recip), False, False, 0)
+            rbar.pack_start(self.btn("Eltávolítás", self.pq_del_recip), False, False, 0)
+            rbox.pack_start(rbar, False, False, 0)
+            rbox.set_hexpand(True)
+            g.attach(Gtk.Label(label="Címzettek\n(nyilvános kulcsok):", xalign=1), 0, 2, 1, 1)
+            g.attach(rbox, 1, 2, 1, 1)
+            self.pq_e_usepw = Gtk.CheckButton(label="Jelszóval is feloldható legyen (Argon2id)")
+            g.attach(self.pq_e_usepw, 1, 3, 1, 1)
+            self.pq_e_pw1, self.pq_e_pw2 = Gtk.Entry(), Gtk.Entry()
+            for e in (self.pq_e_pw1, self.pq_e_pw2):
+                e.set_visibility(False)
+            self.pq_e_pw1.set_placeholder_text(f"legalább {PQ_MIN_PASS} karakter")
+            for r, (t, w) in enumerate((("Jelszó:", self.pq_e_pw1), ("Jelszó még egyszer:", self.pq_e_pw2)), start=4):
+                g.attach(Gtk.Label(label=t, xalign=1), 0, r, 1, 1)
+                w.set_hexpand(True)
+                g.attach(w, 1, r, 1, 1)
+
+            def usepw_changed(*_):
+                on = self.pq_e_usepw.get_active()
+                self.pq_e_pw1.set_sensitive(on)
+                self.pq_e_pw2.set_sensitive(on)
+            self.pq_e_usepw.connect("toggled", usepw_changed)
+            usepw_changed()
+            self.pq_e_out = Gtk.Entry()
+            self.ag_path_row(g, 6, "Kimeneti fájl", self.pq_e_out, "save", "üresen hagyva: a forrás neve + .pqenc")
+            self.pq_b_enc = self.btn("Titkosítás", self.pq_encrypt)
+            v.pack_start(self.pq_b_enc, False, False, 0)
+            v.pack_start(self.lab("A kimeneti fájl csak a teljes feldolgozás sikeres lezárása után jön létre; meglévő fájlt a program "
+                                  "nem ír felül. A fájlnevet a titkosított fájl nem tartalmazza."), False, False, 0)
+            return v
+
+        def pq_add_recip(self, *_):
+            files = self.cr_pick_file("Nyilvános kulcsfájl (.pqpub)", multiple=True)
+            for f in files or []:
+                try:
+                    k = pq_read_pub(f)
+                except PqError as e:
+                    self.say(1, f"{os.path.basename(f)}: {e}")
+                    continue
+                if any(r["fp"] == k["fp"] for r in self.pq_recips):
+                    continue
+                k["path"] = f
+                self.pq_recips.append(k)
+                self.pq_r_store.append([k["name"], k["kem"], pq_fp_text(k["fp"]), os.path.basename(f)])
+
+        def pq_del_recip(self, *_):
+            model, it = self.pq_r_tv.get_selection().get_selected()
+            if it:
+                fp = model[it][2]
+                self.pq_recips = [r for r in self.pq_recips if pq_fp_text(r["fp"]) != fp]
+                model.remove(it)
+
+        def pq_encrypt(self, *_):
+            src = self.pq_e_src.get_text().strip()
+            usepw = self.pq_e_usepw.get_active()
+            p1, p2 = self.pq_e_pw1.get_text(), self.pq_e_pw2.get_text()
+            msg = ""
+            if not src:
+                msg = "Add meg a titkosítandó fájl vagy mappa útvonalát."
+            elif not self.pq_recips and not usepw:
+                msg = "Adj meg legalább egy címzettet (nyilvános kulcsot), vagy kapcsold be a jelszavas feloldást."
+            elif usepw and p1 != p2:
+                msg = "A két jelszó nem egyezik."
+            if msg:
+                self.say(1, msg)
+                return
+            out = self.pq_e_out.get_text().strip() or (src.rstrip("/") + ".pqenc")
+            recips = list(self.pq_recips)
+            pw = p1 if usepw else None
+            self.pq_e_pw1.set_text("")
+            self.pq_e_pw2.set_text("")
+            res = self.pq_run("Titkosítás", lambda progress, cancel, log: "Titkosítva: " + pq_encrypt(
+                src, out, recipients=recips, password=pw, progress=progress, log=log, cancel=cancel))
+            self.pq_report(res)
+
+        # --- visszafejtés
+        def pq_tab_decrypt(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            v.pack_start(g, False, False, 0)
+            self.pq_d_src = Gtk.Entry()
+            self.ag_path_row(g, 0, "Titkosított fájl", self.pq_d_src, "open", "/elérési/út/fajl.pqenc")
+            self.pq_d_info = Gtk.Label(xalign=0)
+            self.pq_d_info.set_line_wrap(True)
+            g.attach(self.pq_d_info, 1, 1, 1, 1)
+            self.pq_d_kind = "file"
+            self.pq_d_src.connect("changed", self.pq_d_inspect)
+            self.pq_d_key_rb = Gtk.RadioButton.new_with_label_from_widget(None, "Titkos kulcsfájllal")
+            self.pq_d_pw_rb = Gtk.RadioButton.new_with_label_from_widget(self.pq_d_key_rb, "A fájl jelszavával")
+            mb = Gtk.Box(spacing=14)
+            mb.pack_start(self.pq_d_key_rb, False, False, 0)
+            mb.pack_start(self.pq_d_pw_rb, False, False, 0)
+            g.attach(Gtk.Label(label="Mód:", xalign=1), 0, 2, 1, 1)
+            g.attach(mb, 1, 2, 1, 1)
+            self.pq_d_key = Gtk.Entry()
+            self.pq_d_keyrow = self.ag_path_row(g, 3, "Titkos kulcsfájl", self.pq_d_key, "open", "/elérési/út/kulcs.pqkey")
+            self.pq_d_pw = Gtk.Entry()
+            self.pq_d_pw.set_visibility(False)
+            self.pq_d_pwlbl = Gtk.Label(label="Kulcs jelszava:", xalign=1)
+            g.attach(self.pq_d_pwlbl, 0, 4, 1, 1)
+            self.pq_d_pw.set_hexpand(True)
+            g.attach(self.pq_d_pw, 1, 4, 1, 1)
+
+            def mode_changed(*_):
+                key = self.pq_d_key_rb.get_active()
+                self.pq_d_keyrow.set_sensitive(key)
+                self.pq_d_pwlbl.set_text("Kulcs jelszava:" if key else "Fájl jelszava:")
+            self.pq_d_key_rb.connect("toggled", mode_changed)
+            mode_changed()
+            self.pq_d_out = Gtk.Entry()
+            self.pq_d_out.set_placeholder_text("üresen hagyva: a titkosított fájl mellé")
+            orow = Gtk.Box(spacing=6)
+            orow.pack_start(self.pq_d_out, True, True, 0)
+
+            def browse_out(*_):
+                p = (self.ag_choose("Célmappa", "dir") if self.pq_d_kind == "tar"
+                     else self.ag_choose("Kimeneti fájl", "save", self.pq_default_out()))
+                if p:
+                    self.pq_d_out.set_text(p)
+            orow.pack_start(self.btn("Tallózás…", browse_out), False, False, 0)
+            orow.set_hexpand(True)
+            g.attach(Gtk.Label(label="Kimenet (fájl vagy célmappa):", xalign=1), 0, 5, 1, 1)
+            g.attach(orow, 1, 5, 1, 1)
+            self.pq_d_over = Gtk.CheckButton(label="Meglévő célfájl felülírása (csak sikeres, ellenőrzött visszafejtés után cserélődik)")
+            g.attach(self.pq_d_over, 1, 6, 1, 1)
+            self.pq_b_dec = self.btn("Visszafejtés", self.pq_decrypt)
+            v.pack_start(self.pq_b_dec, False, False, 0)
+            v.pack_start(self.lab("Hibás, csonka vagy módosított fájlt a program nem fogad el: ilyenkor semmilyen részlegesen "
+                                  "visszafejtett fájl vagy mappa nem marad hátra."), False, False, 0)
+            return v
+
+        def pq_default_out(self):
+            src = self.pq_d_src.get_text().strip()
+            return src[:-6] if src.endswith(".pqenc") else (src + ".dec" if src else None)
+
+        def pq_d_inspect(self, *_):
+            src = self.pq_d_src.get_text().strip()
+            self.pq_d_kind = "file"
+            if not src or not os.path.isfile(src):
+                self.pq_d_info.set_text("")
+                return
+            try:
+                inf = pq_inspect(src)
+            except PqError as e:
+                self.pq_d_info.set_text(f"⚠ {e}")
+                return
+            self.pq_d_kind = inf["payload"]
+            kids = ", ".join(f"{r['kem']} (azonosító {r['kid'][:8]}…)" for r in inf["recipients"]) or "nincs"
+            self.pq_d_info.set_text(f"Tartalom: {'mappa' if inf['payload'] == 'tar' else 'fájl'} · kulcsos címzettek: {kids} · "
+                                    f"jelszóval is feloldható: {'igen' if inf['password'] else 'nem'}. (A fejléc hitelességét a "
+                                    "visszafejtés ellenőrzi.)")
+            self.pq_d_out.set_placeholder_text("üresen hagyva: a titkosított fájl mellé" if inf["payload"] == "tar"
+                                               else "üresen hagyva: a fájl neve .pqenc nélkül")
+
+        def pq_decrypt(self, *_):
+            src = self.pq_d_src.get_text().strip()
+            key_mode = self.pq_d_key_rb.get_active()
+            key, pw = self.pq_d_key.get_text().strip(), self.pq_d_pw.get_text()
+            msg = ""
+            if not src:
+                msg = "Add meg a visszafejtendő fájl útvonalát."
+            elif key_mode and not key:
+                msg = "Add meg a titkos kulcsfájlt."
+            elif not pw:
+                msg = "Add meg a jelszót."
+            if msg:
+                self.say(1, msg)
+                return
+            out = self.pq_d_out.get_text().strip()
+            if not out:
+                out = os.path.dirname(src) if self.pq_d_kind == "tar" else (self.pq_default_out() or "")
+            over = self.pq_d_over.get_active()
+            self.pq_d_pw.set_text("")
+            res = self.pq_run("Visszafejtés", lambda progress, cancel, log: "Visszafejtve: " + pq_decrypt(
+                src, out, priv_path=key if key_mode else None, key_password=pw if key_mode else None,
+                file_password=None if key_mode else pw, overwrite=over, progress=progress, log=log, cancel=cancel))
+            self.pq_report(res)
+
+        # --- kulcsok
+        def pq_tab_keys(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            v.pack_start(self.lab("A kulcspár két részből áll: a titkos kulcsfájlt (.pqkey) a program jelszóval védve tárolja, és senkinek "
+                                  "nem szabad odaadni; a nyilvános kulcsot (.pqpub) szabadon megoszthatod: aki ezzel titkosít neked, "
+                                  "azt csak a te titkos kulcsod és jelszavad fejti vissza. A titkos kulcs és a jelszó nélkül az adatok "
+                                  "nem állíthatók vissza, ezért készíts biztonsági mentést a kulcsfájlról."), False, False, 0)
+            bar = Gtk.Box(spacing=8)
+            self.pq_b_gen = self.btn("Új kulcspár készítése…", self.pq_keygen)
+            self.pq_b_show = self.btn("Kulcs adatai…", self.pq_keyinfo)
+            self.pq_b_chpw = self.btn("Titkos kulcs jelszavának módosítása…", self.pq_chpw)
+            for w in (self.pq_b_gen, self.pq_b_show, self.pq_b_chpw):
+                bar.pack_start(w, False, False, 0)
+            v.pack_start(bar, False, False, 0)
+            return v
+
+        def pq_show(self, title, text):
+            d, area = self.xp_dialog(title, "crypto", "", "OK")
+            box = Gtk.Box(orientation=V, spacing=10)
+            box.set_border_width(18)
+            l = Gtk.Label(label=text, xalign=0)
+            l.set_selectable(True)
+            l.set_line_wrap(True)
+            l.set_max_width_chars(70)
+            box.pack_start(l, False, False, 0)
+            area.pack_start(box, True, True, 0)
+            d.show_all()
+            d.get_widget_for_response(Gtk.ResponseType.CANCEL).hide()
+            d.run()
+            d.destroy()
+
+        def pq_keygen(self, *_):
+            d, area = self.xp_dialog("Új posztkvantum kulcspár", "crypto", "A titkos kulcs jelszóval védve kerül a fájlba (Argon2id + AES-256-GCM).", "Létrehozás")
+            d.set_default_size(560, -1)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            g.set_border_width(16)
+            area.pack_start(g, True, True, 0)
+            e_name = Gtk.Entry()
+            e_name.set_placeholder_text("pl. Anna munkahelyi kulcsa")
+            cb = Gtk.ComboBoxText()
+            kems = [1, 2]
+            cb.append_text("ML-KEM-768 (NIST 3. biztonsági kategória, ajánlott alapértelmezés)")
+            cb.append_text("ML-KEM-1024 (NIST 5. biztonsági kategória, nagyobb kulcsok)")
+            cb.set_active(0)
+            p1, p2 = Gtk.Entry(), Gtk.Entry()
+            for e in (p1, p2):
+                e.set_visibility(False)
+            p1.set_placeholder_text(f"legalább {PQ_MIN_PASS} karakter")
+            keydir = os.path.join(os.path.expanduser("~"), ".config", APP_NAME, "keys")
+            e_dir = Gtk.Entry()
+            e_dir.set_text(keydir)
+            for r, (t, w) in enumerate((("Kulcs neve:", e_name), ("Algoritmus:", cb), ("Jelszó:", p1), ("Jelszó még egyszer:", p2),
+                                        ("Mentés ide (mappa):", e_dir))):
+                g.attach(Gtk.Label(label=t, xalign=1), 0, r, 1, 1)
+                w.set_hexpand(True)
+                g.attach(w, 1, r, 1, 1)
+            err = Gtk.Label(xalign=0)
+            err.set_line_wrap(True)
+            err.set_margin_start(16)
+            err.set_margin_end(16)
+            area.pack_start(err, False, False, 4)
+            d.show_all()
+            while True:
+                if d.run() != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return
+                name, folder = e_name.get_text().strip(), e_dir.get_text().strip()
+                msg = ""
+                if not name:
+                    msg = "Adj nevet a kulcsnak."
+                elif p1.get_text() != p2.get_text():
+                    msg = "A két jelszó nem egyezik."
+                elif len(p1.get_text()) < PQ_MIN_PASS:
+                    msg = f"A jelszó legalább {PQ_MIN_PASS} karakter legyen."
+                elif not folder.startswith("/"):
+                    msg = "A mappa teljes elérési út legyen."
+                if msg:
+                    err.set_markup(f'<span foreground="#b91c1c">⚠ {msg}</span>')
+                    continue
+                break
+            kem, pw = kems[cb.get_active()], p1.get_text()
+            d.destroy()
+            base = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "kulcs"
+            priv, pub = os.path.join(folder, base + ".pqkey"), os.path.join(folder, base + ".pqpub")
+
+            def work(progress, cancel, log):
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+                r = pq_generate(kem, name, pw, priv, pub, log)
+                return pq_fp_text(r["fp"]) + "|" + r["kem"]
+            res = self.pq_run("Kulcspár létrehozása", work)
+            if "err" in res:
+                self.say(1, res["err"])
+                return
+            fp, kem_name = res["msg"].split("|")
+            self.say(0, "A kulcspár elkészült.")
+            self.pq_show("Új kulcspár", f"A kulcspár elkészült ({kem_name}).\n\nTitkos kulcs (jelszóval védve):\n{priv}\n\nNyilvános kulcs "
+                         f"(megosztható):\n{pub}\n\nUjjlenyomat (a nyilvános kulcs azonosítására, pl. telefonon egyeztetéshez):\n{fp}\n\n"
+                         "FIGYELEM: a titkos kulcsfájl és a jelszó nélkül a titkosított adatok nem állíthatók vissza. Készíts "
+                         "biztonsági mentést a kulcsfájlról, és a jelszót őrizd biztonságos helyen.")
+
+        def pq_keyinfo(self, *_):
+            path = self.ag_choose("Kulcsfájl (.pqkey vagy .pqpub)", "open")
+            if not path:
+                return
+            try:
+                txt = pq_read_small(path)
+                if "PQENC ENCRYPTED PRIVATE KEY" in txt:
+                    i, kind = pq_read_priv_info(path), "titkos kulcs (jelszóval védett)"
+                else:
+                    i, kind = pq_read_pub(path), "nyilvános kulcs"
+            except PqError as e:
+                self.say(1, str(e))
+                return
+            self.pq_show("Kulcs adatai", f"Típus: {kind}\nNév: {i['name']}\nAlgoritmus: {i['kem']} (NIST FIPS 203)\n"
+                         f"Ujjlenyomat: {pq_fp_text(i['fp'])}\nFájl: {path}")
+
+        def pq_chpw(self, *_):
+            d, area = self.xp_dialog("Titkos kulcs jelszavának módosítása", "crypto", "", "Módosítás")
+            d.set_default_size(540, -1)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            g.set_border_width(16)
+            area.pack_start(g, True, True, 0)
+            e_key, o, n1, n2 = Gtk.Entry(), Gtk.Entry(), Gtk.Entry(), Gtk.Entry()
+            for e in (o, n1, n2):
+                e.set_visibility(False)
+            self.ag_path_row(g, 0, "Titkos kulcsfájl", e_key, "open", "/elérési/út/kulcs.pqkey")
+            for r, (t, w) in enumerate((("Jelenlegi jelszó:", o), ("Új jelszó:", n1), ("Új jelszó még egyszer:", n2)), start=1):
+                g.attach(Gtk.Label(label=t, xalign=1), 0, r, 1, 1)
+                w.set_hexpand(True)
+                g.attach(w, 1, r, 1, 1)
+            err = Gtk.Label(xalign=0)
+            err.set_margin_start(16)
+            area.pack_start(err, False, False, 4)
+            d.show_all()
+            while True:
+                if d.run() != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return
+                msg = ""
+                if not e_key.get_text().strip():
+                    msg = "Add meg a kulcsfájlt."
+                elif n1.get_text() != n2.get_text():
+                    msg = "Az új jelszavak nem egyeznek."
+                elif len(n1.get_text()) < PQ_MIN_PASS:
+                    msg = f"Az új jelszó legalább {PQ_MIN_PASS} karakter legyen."
+                if msg:
+                    err.set_markup(f'<span foreground="#b91c1c">⚠ {msg}</span>')
+                    continue
+                break
+            path, old, new = e_key.get_text().strip(), o.get_text(), n1.get_text()
+            d.destroy()
+            res = self.pq_run("Jelszó módosítása", lambda progress, cancel, log: (pq_change_password(path, old, new, log) or
+                                                                                  "A titkos kulcs jelszava megváltozott."))
+            self.pq_report(res)
+
+        # --- biztonsági információ
+        def pq_tab_info(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            txt = (
+                "Mit használ a program (szabványos építőelemek, saját kriptográfiai algoritmus nélkül):\n"
+                "• Kulcsegységesítés: ML-KEM-768 vagy ML-KEM-1024 (NIST FIPS 203, 2024), a NIST által szabványosított, posztkvantum "
+                "célú kulcsegységesítő eljárás.\n"
+                "• Adattitkosítás: AES-256-GCM (NIST SP 800-38D), 256 KiB-os hitelesített blokkokban; minden blokk hitelesítése és az "
+                "utolsó blokk megjelölése véd a módosítás, a csonkítás és a blokkcsere ellen.\n"
+                "• Kulcsleszármaztatás: HKDF-SHA-256 (RFC 5869); a fejlécet HMAC-SHA-256 védi.\n"
+                "• Jelszóvédelem: Argon2id (RFC 9106). A titkos kulcsfájl és a jelszavas mód ezen alapul; a jelszavakat a program "
+                "sehol nem tárolja.\n"
+                "• Megvalósítás: pyca/cryptography (OpenSSL-alapú), rögzített, ellenőrző összeggel védett kiadásban.\n\n"
+                "Mit jelent ez, és mit nem:\n"
+                "• Az ML-KEM-et a NIST kvantumszámítógépes támadások elleni védelemre szabványosította. Ez nem matematikai bizonyíték "
+                "arra, hogy az eljárás feltörhetetlen: a biztonság a szabvány szerinti paraméterek és a megvalósítás helyességén alapul.\n"
+                "• Ez a program nem rendelkezik FIPS 140 hitelesítéssel és független biztonsági auditon sem esett át.\n"
+                "• A program csak a szabványos ML-KEM-et használja, klasszikus (például X25519) kiegészítés nélkül. Egyes hatóságok az "
+                "átmeneti időszakra hibrid megoldást javasolnak; a fájlformátum helyet hagy a későbbi bővítésre.\n"
+                "• A titkosítás nem igazolja a feladó kilétét: a program nem ír alá (nincs digitális aláírás).\n"
+                "• A fájl fejléce nem titkosított: elárulja a tartalom típusát (fájl vagy mappa), a címzettek kulcsának azonosítóját és "
+                "megközelítőleg a méretet. A fájlnevet a titkosított fájl nem tartalmazza.\n"
+                "• A jelszavas mód szimmetrikus 256 bites kulcsot használ. A Grover-algoritmus a hatékony kulcserősséget nagyjából "
+                "felezi (kb. 128 bit), ami a jelenlegi becslések szerint elegendő; a gyenge pont ilyenkor a jelszó erőssége.\n"
+                "• A Python nem garantálja a memória törlését: a titkos adatok a művelet után rövid ideig a memóriában maradhatnak.")
+            l = Gtk.Label(label=txt, xalign=0)
+            l.set_line_wrap(True)
+            l.set_selectable(True)
+            v.pack_start(l, False, False, 0)
+            return v
 
         # ------------------------------------------------ Bejelentkező ablak
         def page_login(self):
