@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3 
 """Ciszterci Admin – YaST-szerű vezérlőpult (GTK3) egyszerű felhasználóknak.
 
 Első indításkor (python3 ciszterci-admin.py) telepíti, amire szüksége van, beépül a rendszerbe
