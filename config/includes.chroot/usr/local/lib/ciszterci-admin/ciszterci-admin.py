@@ -274,6 +274,11 @@ def install_main(src):
                 ilog(f"Polkit hitelesítő ügynök telepítése: {c} (kijelentkezés/belépés után él)")
                 sh(["apt-get", "install", "-y", c])
                 break
+    if os.path.exists("/usr/bin/xflock4"):
+        try:
+            ilog(lock_setup(sh, ilog, invoking_user()))
+        except Exception as e:  # noqa: BLE001
+            ilog(f"Figyelem: a képernyőzár beállítása nem sikerült: {e}")
     os.makedirs(LIBDIR, exist_ok=True)
     os.chmod(LIBDIR, 0o755)
     if os.path.realpath(src) != INSTALL_PATH:
@@ -468,8 +473,106 @@ def op_login(r):
 
 PKG_WHITELIST = {"chrony", "nextcloud-desktop", "wireguard-tools", "samba", "cups", "system-config-printer",
                  "xfce4-settings", "veyon-service", "veyon-configurator",
-                 "xfce4-screensaver", "light-locker", "light-locker-settings", "tcplay", "age",
+                 "xfce4-screensaver", "light-locker", "light-locker-settings", "xscreensaver", "xfce4-session",
+                 "xfconf", "procps", "tcplay", "age",
                  "rclone", "fuse3", "xdg-utils", "timekpr-next", "dnsmasq-base", "nftables", "cron", "libnotify-bin", "gpg"}
+
+
+# ------------------------------------------------ képernyőzár: csak az xscreensaver (xflock4 ezen keresztül zár)
+LOCK_WRAPPER = "/usr/local/bin/" + APP_NAME + "-lock"      # ezt hívja az xflock4 (xfconf: /general/LockCommand)
+LOCK_AUTOSTART = "/etc/xdg/autostart/" + APP_NAME + "-xscreensaver.desktop"
+LOCK_PKGS = ["xfce4-session", "xfconf", "xscreensaver", "procps"]
+LOCK_REMOVE = ["xfce4-screensaver", "light-locker", "light-locker-settings"]
+LOCK_KILL = ["^(/usr/bin/)?xfce4-screensaver( |$)", "^(/usr/bin/)?light-locker( |$)"]
+LOCK_SCRIPT = """#!/bin/sh
+# Automatikusan készült: az xflock4 ezen keresztül zárol az xscreensaverrel.
+if ! pgrep -u "$(id -u)" -x xscreensaver >/dev/null 2>&1; then
+    xscreensaver -no-splash >/dev/null 2>&1 &
+    sleep 2
+fi
+exec xscreensaver-command -lock
+"""
+LOCK_DESKTOP = """[Desktop Entry]
+Type=Application
+Name=XScreenSaver
+Comment=Képernyővédő és képernyőzár (xscreensaver)
+Exec=xscreensaver -no-splash
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true
+"""
+
+
+def lock_user_xfconf(run, log, user):
+    """A felhasználó xfce4-session csatornájában a LockCommand beállítása (a root segédből, runuser-rel)."""
+    if not user:
+        log("Figyelem: nem derült ki a felhasználó, a LockCommand a Képernyővédő oldalon állítható be.")
+        return
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return
+    bus = f"/run/user/{uid}/bus"
+    if not os.path.exists(bus):
+        log("Nincs futó felhasználói D-Bus munkamenet, a LockCommand a Képernyővédő oldalon állítható be.")
+        return
+    run(["runuser", "-u", user, "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}", "xfconf-query",
+         "-c", "xfce4-session", "-p", "/general/LockCommand", "--create", "-t", "string", "-s", LOCK_WRAPPER])
+
+
+def lock_setup(run, log, user=None):
+    """Csak az xscreensaver marad: hiányzó csomagok telepítése, xfce4-screensaver és light-locker törlése,
+    autostart, zároló-wrapper és LockCommand beállítása."""
+    need = [p for p in LOCK_PKGS if not pkg_ok(p)]
+    if need:
+        log("Hiányzó csomagok telepítése: " + ", ".join(need))
+        run(["apt-get", "update"])
+        if run(["apt-get", "install", "-y"] + need) != 0:
+            raise RuntimeError("A zároláshoz szükséges csomagok telepítése nem sikerült: " + ", ".join(need))
+    gone = [p for p in LOCK_REMOVE if pkg_ok(p)]
+    if gone:
+        log("Ütköző csomagok eltávolítása: " + ", ".join(gone))
+        run(["apt-get", "remove", "--purge", "-y"] + gone)
+    for pat in LOCK_KILL:
+        run(["pkill", "-f", pat])
+    if not os.path.exists("/etc/xdg/autostart/xscreensaver.desktop"):
+        put(LOCK_AUTOSTART, LOCK_DESKTOP, 0o644)
+        log(f"Autostart létrehozva: {LOCK_AUTOSTART}")
+    put(LOCK_WRAPPER, LOCK_SCRIPT, 0o755)
+    log(f"Zároló-wrapper kész: {LOCK_WRAPPER}")
+    lock_user_xfconf(run, log, user or invoking_user())
+    return ("Kész: csak az xscreensaver marad. Az xflock4 a(z) " + LOCK_WRAPPER + " parancsot hívja "
+            "(xscreensaver-command -lock). A következő bejelentkezéstől az xscreensaver magától indul.")
+
+
+def op_sv_setup(r):
+    return lock_setup(lambda c: hrun(c, check=False), hlog)
+
+
+def lock_status():
+    """Figyelmeztetés a Képernyővédő oldalra. Üres: minden rendben."""
+    out = []
+    try:
+        p = subprocess.run(["xfconf-query", "-c", "xfce4-session", "-p", "/general/LockCommand"],
+                           capture_output=True, text=True, timeout=5)
+        cur = p.stdout.strip() if p.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        cur = ""
+    if cur != LOCK_WRAPPER:
+        out.append("⚠ Az xflock4 zárolóparancsa nincs beállítva (LockCommand): a „Zárolás javítása” gomb rendbe teszi.")
+    other = [p for p in sv_running() if p != "xscreensaver"]
+    if other:
+        out.append("⚠ Az xscreensaver mellett fut: " + ", ".join(other) + ". Ez jelszó nélkül feloldhatatlan zárat "
+                   "okozhat: a „Zárolás javítása” gomb eltávolítja.")
+    return "\n".join(out)
+
+
+def sv_set_lockcommand():
+    """A bejelentkezett felhasználó saját xfconf-jában a LockCommand beállítása. (True, ha sikerült)"""
+    try:
+        return subprocess.run(["xfconf-query", "-c", "xfce4-session", "-p", "/general/LockCommand", "--create",
+                               "-t", "string", "-s", LOCK_WRAPPER], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def op_pkg(r):
@@ -5070,7 +5173,7 @@ def pq_decrypt(src, target, priv_path=None, key_password=None, file_password=Non
     return result
 
 
-OPS = {"login": op_login, "pkg": op_pkg, "deb": op_deb, "debremove": op_debremove,
+OPS = {"login": op_login, "pkg": op_pkg, "sv_setup": op_sv_setup, "deb": op_deb, "debremove": op_debremove,
        "chrony": op_chrony, "chrony_ctl": op_chrony_ctl, "time": op_time,
        "wg_list": op_wg_list, "wg_save": op_wg_save, "wg_up": op_wg_up, "wg_down": op_wg_down,
        "wg_delete": op_wg_delete, "wg_autostart": op_wg_autostart,
@@ -5197,10 +5300,9 @@ def vpn_direct():
 
 KJ_TOOLS = ("xfce4-display-settings", "arandr", "lxrandr")
 FW_BIN = "/usr/local/bin/ciszterci-tuzfal"      # a Ciszterci tűzfal parancsa
-SV_TOOLS = (("xfce4-screensaver-preferences", "xfce4-screensaver"),
-            ("xscreensaver-settings", "xscreensaver"))          # (beállító program, háttérfolyamat)
+SV_TOOLS = (("xscreensaver-settings", "xscreensaver"),)          # (beállító program, háttérfolyamat)
 SV_PROCS = ("xfce4-screensaver", "xscreensaver", "light-locker")
-SV_LEGACY = ("light-locker", "light-locker-settings")           # az Xfce 4.20 óta nem támogatott, ütközik az újjal
+SV_LEGACY = ("xfce4-screensaver", "light-locker", "light-locker-settings")           # az Xfce 4.20 óta nem támogatott, ütközik az újjal
 
 
 def sv_tool():
@@ -5215,7 +5317,7 @@ def sv_running():
     out = []
     for proc in SV_PROCS:
         try:
-            if subprocess.run(["pgrep", "-x", proc], capture_output=True).returncode == 0:
+            if subprocess.run(["pgrep", "-f", "^(/usr/bin/)?" + proc + "( |$)"], capture_output=True).returncode == 0:
                 out.append(proc)
         except OSError:
             break
@@ -5990,14 +6092,13 @@ def gui_main(helper=None, run=True):
                                      "bejelentkezéskor indul el).")
                 if legacy and t:
                     warn = (f"⚠ A(z) {', '.join(legacy)} az {t[1]} mellett ütközhet (dupla zárolás, hibásan működő "
-                            "időzítés). Javasolt eltávolítani: a „light-locker eltávolítása” gomb ezt elvégzi.")
+                            "időzítés). Javasolt eltávolítani: a „Felesleges zárolók eltávolítása” gomb ezt elvégzi.")
                 elif legacy:
-                    warn = ("⚠ Csak a light-locker van telepítve: az Xfce 4.20 óta ez már nem állítható a "
-                            "beállítóból. Telepítsd az xfce4-screensaver programot, a light-locker ilyenkor "
-                            "eltávolításra kerül.")
+                    warn = ("⚠ Az xscreensaver nincs telepítve, de van másik zároló (" + ", ".join(legacy) + "): a "
+                            "„Zárolás javítása” gomb telepíti az xscreensavert, a többit eltávolítja.")
                 else:
                     warn = ""
-                self.sv_warn.set_text(warn)
+                self.sv_warn.set_text("\n".join(x for x in (warn, lock_status()) if x))
                 self.sv_hint.set_text(f"A megnyitandó program: {t[0]}." if t else
                                       "⚠ Nincs használható képernyővédő-beállító program telepítve: telepítsd az "
                                       "alábbi gombbal.")
@@ -6986,9 +7087,10 @@ def gui_main(helper=None, run=True):
             b.pack_start(self.sv_hint, False, False, 0)
             bar = Gtk.Box(spacing=8)
             self.sv_btn = self.btn("Képernyővédő beállításainak megnyitása", self.sv_open)
-            self.sv_inst = self.btn("Képernyővédő telepítése", self.sv_install)
-            self.sv_fix = self.btn("light-locker eltávolítása", self.sv_remove_legacy)
-            for w in (self.sv_btn, self.sv_inst, self.sv_fix):
+            self.sv_inst = self.btn("Képernyővédő telepítése (xscreensaver)", self.sv_install)
+            self.sv_fix = self.btn("Felesleges zárolók eltávolítása", self.sv_remove_legacy)
+            self.sv_lock = self.btn("Zárolás javítása (xflock4)", self.sv_lock_setup)
+            for w in (self.sv_btn, self.sv_inst, self.sv_fix, self.sv_lock):
                 bar.pack_start(w, False, False, 0)
             b.pack_start(bar, False, False, 0)
             return b
@@ -7005,22 +7107,27 @@ def gui_main(helper=None, run=True):
                 return
             self.say(0, "A képernyővédő beállításai megnyíltak.")
 
+        def sv_lock_setup(self, *_):
+            gone = [p for p in LOCK_REMOVE if pkg_ok(p)]
+            text = ("Rendbe teszem a képernyőzárat? Az xscreensaver marad az egyetlen képernyővédő és zároló; "
+                    "hiányzó csomagok (xfce4-session, xfconf, xscreensaver) telepítése, autostart, valamint az "
+                    "xflock4 beállítása (xscreensaver-command -lock).")
+            if gone:
+                text += "\n\nEltávolításra kerül: " + ", ".join(gone) + "."
+            if not self.confirm(text):
+                return
+
+            def after(rc, msg, data):
+                if rc == 0:
+                    ok = sv_set_lockcommand()
+                    self.say(0 if ok else 1, msg if ok else msg + " A LockCommand beállítása nem sikerült (xfconf-query).")
+            self.run_task([("sv_setup", {})], after)
+
         def sv_install(self, *_):
-            legacy = sv_legacy()
-            text = "Telepítem az xfce4-screensaver csomagot (képernyővédő és képernyőzár)?"
-            steps = [("pkg", {"action": "install", "pkgs": ["xfce4-screensaver"]})]
-            if legacy:
-                text += (f"\n\nA(z) {', '.join(legacy)} el lesz távolítva, mert a két program együtt ütközik "
-                         "(dupla zárolás, nem állítható időzítés).")
-                steps.append(("pkg", {"action": "remove", "pkgs": legacy}))
-            if self.confirm(text):
-                self.run_task(steps)
+            self.sv_lock_setup()
 
         def sv_remove_legacy(self, *_):
-            legacy = sv_legacy()
-            if legacy and self.confirm(f"Eltávolítom a(z) {', '.join(legacy)} csomagot?\n\nAz xfce4-screensaver "
-                                       "marad az egyetlen képernyővédő és képernyőzár."):
-                self.run_task([("pkg", {"action": "remove", "pkgs": legacy})])
+            self.sv_lock_setup()
 
         # ------------------------------------------------ Titkosítás (tcplay)
         def page_crypto(self):
