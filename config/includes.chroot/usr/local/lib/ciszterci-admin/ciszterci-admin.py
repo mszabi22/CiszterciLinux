@@ -2660,6 +2660,64 @@ def op_tc_create(r):
     return "A titkosított kötet elkészült. Csatlakoztatni a „Kötetek” fülön lehet."
 
 
+# ------------------------------------------------------------ mentett kulcsfájl-útvonalak (csak útvonalak, titkot nem tárolunk)
+KP_FILE = os.path.join(os.path.expanduser("~"), ".config", APP_NAME, "key-paths.json")
+KP_MAX = 12
+KP_KINDS = ("age", "pq")
+
+
+def kp_load():
+    try:
+        with open(KP_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def kp_get(kind):
+    """(megjegyzés be van-e kapcsolva, mentett útvonalak: legutóbbi elöl)"""
+    e = kp_load().get(kind)
+    if not isinstance(e, dict):
+        return True, []
+    paths = [p for p in e.get("paths", []) if isinstance(p, str) and p.startswith("/")]
+    return bool(e.get("remember", True)), paths[:KP_MAX]
+
+
+def kp_write(d):
+    try:
+        os.makedirs(os.path.dirname(KP_FILE), mode=0o700, exist_ok=True)
+        tmp = KP_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, KP_FILE)
+        return True
+    except OSError:
+        return False
+
+
+def kp_store(kind, path=None, remember=None, clear=False):
+    """Útvonal mentése (legutóbbi elöl), a megjegyzés be-/kikapcsolása vagy a lista törlése. Hibánál nem dob kivételt."""
+    if kind not in KP_KINDS:
+        return False
+    d = kp_load()
+    e = d.get(kind) if isinstance(d.get(kind), dict) else {}
+    on, paths = kp_get(kind)
+    if remember is not None:
+        on = bool(remember)
+    if clear:
+        paths = []
+    if path and isinstance(path, str) and path.startswith("/"):
+        path = os.path.normpath(path)
+        paths = [path] + [p for p in paths if p != path]
+    d[kind] = {"remember": on, "paths": paths[:KP_MAX]}
+    return kp_write(d)
+
+
+
 # ------------------------------------------------------------ age (fájl- és mappatitkosítás, root nélkül)
 AGE_RECIP_RE = re.compile(r"^(age1[a-z0-9]{10,}|ssh-(ed25519|rsa) [A-Za-z0-9+/=]+(\s.*)?)$")
 
@@ -7581,8 +7639,8 @@ def gui_main(helper=None, run=True):
             threading.Thread(target=worker, daemon=True).start()
             return True
 
-        def ag_choose(self, title, mode, default=None):
-            """mode: open | save | dir. Visszatérés: útvonal vagy None."""
+        def ag_choose(self, title, mode, default=None, kind=None):
+            """mode: open | save | dir. kind (age | pq): a mentett kulcsútvonalak csoportja. Visszatérés: útvonal vagy None."""
             act = {"open": Gtk.FileChooserAction.OPEN, "save": Gtk.FileChooserAction.SAVE,
                    "dir": Gtk.FileChooserAction.SELECT_FOLDER}[mode]
             d = Gtk.FileChooserDialog(title=title, transient_for=self, action=act)
@@ -7592,20 +7650,69 @@ def gui_main(helper=None, run=True):
                 if default:
                     d.set_current_folder(os.path.dirname(default))
                     d.set_current_name(os.path.basename(default))
+            elif kind and mode == "open":
+                on, saved = kp_get(kind)
+                if on and saved and os.path.isdir(os.path.dirname(saved[0])):
+                    d.set_current_folder(os.path.dirname(saved[0]))
             res = d.get_filename() if d.run() == Gtk.ResponseType.OK else None
             d.destroy()
+            if res and kind and mode == "open" and kp_get(kind)[0]:
+                kp_store(kind, res)
             return res
 
-        def ag_path_row(self, g, r, text, entry, mode, ph=""):
+        def ag_path_row(self, g, r, text, entry, mode, ph="", remember=None):
+            """remember (age | pq): a kulcsfájl útvonalának megjegyzése, mentett lista és előtöltés."""
             entry.set_placeholder_text(ph)
             row = Gtk.Box(spacing=6)
             row.pack_start(entry, True, True, 0)
 
             def browse(*_):
-                p = self.ag_choose(text, mode)
+                p = self.ag_choose(text, mode, kind=remember)
                 if p:
                     entry.set_text(p)
             row.pack_start(self.btn("Tallózás…", browse), False, False, 0)
+            if remember:
+                chk = Gtk.CheckButton(label="Útvonal megjegyzése")
+                chk.set_tooltip_text("A kiválasztott kulcsfájl útvonalát elmenti (csak az útvonalat, a kulcs tartalmát és a jelszót nem).")
+                on, saved = kp_get(remember)
+                chk.set_active(on)
+                if on and saved and not entry.get_text().strip() and os.path.isfile(saved[0]):
+                    entry.set_text(saved[0])
+
+                def toggled(*_):
+                    kp_store(remember, remember=chk.get_active())
+                chk.connect("toggled", toggled)
+
+                def focus_out(*_):
+                    p = entry.get_text().strip()
+                    if chk.get_active() and p.startswith("/") and os.path.isfile(p):
+                        kp_store(remember, p)
+                    return False
+                entry.connect("focus-out-event", focus_out)
+
+                def show_saved(*_):
+                    menu = Gtk.Menu()
+                    paths = kp_get(remember)[1]
+                    for p in paths:
+                        it = Gtk.MenuItem(label=p if os.path.exists(p) else p + "  (nem található)")
+                        it.connect("activate", lambda _w, pp=p: (entry.set_text(pp), kp_store(remember, pp)))
+                        menu.append(it)
+                    if not paths:
+                        it = Gtk.MenuItem(label="(még nincs mentett útvonal)")
+                        it.set_sensitive(False)
+                        menu.append(it)
+                    menu.append(Gtk.SeparatorMenuItem())
+                    it = Gtk.MenuItem(label="A beírt útvonal mentése")
+                    it.connect("activate", lambda *_: kp_store(remember, entry.get_text().strip())
+                               if entry.get_text().strip().startswith("/") else None)
+                    menu.append(it)
+                    it = Gtk.MenuItem(label="Mentett útvonalak törlése")
+                    it.connect("activate", lambda *_: kp_store(remember, clear=True))
+                    menu.append(it)
+                    menu.show_all()
+                    menu.popup_at_pointer(None)
+                row.pack_start(self.btn("Mentettek ▾", show_saved), False, False, 0)
+                row.pack_start(chk, False, False, 0)
             g.attach(Gtk.Label(label=text + ":", xalign=1), 0, r, 1, 1)
             row.set_hexpand(True)
             g.attach(row, 1, r, 1, 1)
@@ -7772,7 +7879,7 @@ def gui_main(helper=None, run=True):
             self.ag_d_pw.set_hexpand(True)
             g.attach(self.ag_d_pw, 1, 3, 1, 1)
             self.ag_d_key = Gtk.Entry()
-            self.ag_d_keyrow = self.ag_path_row(g, 4, "Kulcsfájl", self.ag_d_key, "open", "/elérési/út/key.txt")
+            self.ag_d_keyrow = self.ag_path_row(g, 4, "Kulcsfájl", self.ag_d_key, "open", "/elérési/út/key.txt", remember="age")
             self.ag_d_kpw = Gtk.Entry()
             self.ag_d_kpw.set_visibility(False)
             self.ag_d_kpw.set_placeholder_text("csak ha a kulcsfájl jelszóval védett")
@@ -7885,7 +7992,7 @@ def gui_main(helper=None, run=True):
             self.run_local(lambda: age_keygen(path), done)
 
         def ag_pubkey(self, *_):
-            path = self.ag_choose("Kulcsfájl", "open")
+            path = self.ag_choose("Kulcsfájl", "open", kind="age")
             if not path:
                 return
 
@@ -9075,7 +9182,7 @@ def gui_main(helper=None, run=True):
             g.attach(Gtk.Label(label="Mód:", xalign=1), 0, 2, 1, 1)
             g.attach(mb, 1, 2, 1, 1)
             self.pq_d_key = Gtk.Entry()
-            self.pq_d_keyrow = self.ag_path_row(g, 3, "Titkos kulcsfájl", self.pq_d_key, "open", "/elérési/út/kulcs.pqkey")
+            self.pq_d_keyrow = self.ag_path_row(g, 3, "Titkos kulcsfájl", self.pq_d_key, "open", "/elérési/út/kulcs.pqkey", remember="pq")
             self.pq_d_pw = Gtk.Entry()
             self.pq_d_pw.set_visibility(False)
             self.pq_d_pwlbl = Gtk.Label(label="Kulcs jelszava:", xalign=1)
@@ -9284,7 +9391,7 @@ def gui_main(helper=None, run=True):
             e_key, o, n1, n2 = Gtk.Entry(), Gtk.Entry(), Gtk.Entry(), Gtk.Entry()
             for e in (o, n1, n2):
                 e.set_visibility(False)
-            self.ag_path_row(g, 0, "Titkos kulcsfájl", e_key, "open", "/elérési/út/kulcs.pqkey")
+            self.ag_path_row(g, 0, "Titkos kulcsfájl", e_key, "open", "/elérési/út/kulcs.pqkey", remember="pq")
             for r, (t, w) in enumerate((("Jelenlegi jelszó:", o), ("Új jelszó:", n1), ("Új jelszó még egyszer:", n2)), start=1):
                 g.attach(Gtk.Label(label=t, xalign=1), 0, r, 1, 1)
                 w.set_hexpand(True)
