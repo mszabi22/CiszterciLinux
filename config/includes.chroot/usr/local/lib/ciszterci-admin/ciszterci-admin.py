@@ -4271,6 +4271,10 @@ PQ_MIN_PASS = 10
 PQ_ARGON = {"m": 65536, "i": 3, "p": 4}           # RFC 9106 2. ajánlott paraméterkészlet: 64 MiB, 3 menet, 4 szál
 PQ_ARGON_CAP = {"m": 1 << 20, "i": 10, "p": 16}   # beolvasáskor ennél nagyobb költséget nem fogadunk el (DoS ellen)
 PQ_KEMS = {1: ("ML-KEM-768", 1184, 1088), 2: ("ML-KEM-1024", 1568, 1568)}   # név, nyilvános kulcs, rejtjelezett kulcs hossza
+PQ_SIGS = {1: ("ML-DSA-44", 1312, 2420), 2: ("ML-DSA-65", 1952, 3309), 3: ("ML-DSA-87", 2592, 4627)}   # név, nyilvános kulcs, aláírás hossza
+PQ_SIG_CONTEXT = b"PQENC-v1/file-signature"       # az ML-DSA környezetszövege: az aláírás nem használható fel más célra
+PQ_SIG_MAGIC, PQ_SIG_VERSION = b"PQSG", 1
+PQ_K_PUB, PQ_K_PRIV, PQ_K_SPUB, PQ_K_SPRIV = 1, 2, 3, 4   # kulcsfájl-típusok: KEM nyilvános/titkos, aláíró nyilvános/titkos
 PQ_CRITICAL_SUPPORTED = ()                        # a fejlécben "crit"-ként megadott, általunk ismert szolgáltatások
 PQ_MIN_CRYPTO = (47, 0)                           # az ML-KEM a pyca/cryptography 47.0 óta érhető el
 
@@ -4322,9 +4326,9 @@ def pq_crypto():
         sys.path.insert(0, PQ_LIB)
     try:
         import cryptography
-        from cryptography.exceptions import InvalidTag
+        from cryptography.exceptions import InvalidSignature, InvalidTag
         from cryptography.hazmat.primitives import hashes, hmac
-        from cryptography.hazmat.primitives.asymmetric import mlkem
+        from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
         from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -4339,7 +4343,10 @@ def pq_crypto():
         version=cryptography.__version__, InvalidTag=InvalidTag, hashes=hashes, hmac=hmac, AESGCM=AESGCM,
         Argon2id=Argon2id, HKDF=HKDF,
         kem_priv={1: mlkem.MLKEM768PrivateKey, 2: mlkem.MLKEM1024PrivateKey},
-        kem_pub={1: mlkem.MLKEM768PublicKey, 2: mlkem.MLKEM1024PublicKey})
+        kem_pub={1: mlkem.MLKEM768PublicKey, 2: mlkem.MLKEM1024PublicKey},
+        sig_priv={1: mldsa.MLDSA44PrivateKey, 2: mldsa.MLDSA65PrivateKey, 3: mldsa.MLDSA87PrivateKey},
+        sig_pub={1: mldsa.MLDSA44PublicKey, 2: mldsa.MLDSA65PublicKey, 3: mldsa.MLDSA87PublicKey},
+        MuHasher=mldsa.MLDSAMuHasher, InvalidSignature=InvalidSignature)
     return _PQ
 
 
@@ -4366,6 +4373,22 @@ def pq_selftest():
             bad[0] ^= 1
             assert sk.decapsulate(bytes(bad)) != ss, name + " (módosított rejtjelezett kulcs)"
             done.append(f"{name}: kulcsgenerálás, kulcsegységesítés, módosítás-elutasítás")
+        for sid, (name, _pk, _sl) in PQ_SIGS.items():
+            sk = P.sig_priv[sid].generate()
+            pub = sk.public_key()
+            data = b"onteszt" * 1000
+            h = P.MuHasher(pub, PQ_SIG_CONTEXT)
+            h.update(data[:3000])
+            h.update(data[3000:])
+            sig = sk.sign_mu(h.finalize())
+            pub.verify(sig, data, PQ_SIG_CONTEXT)                  # a darabolt aláírást a szabványos ellenőrzés is elfogadja
+            for bad_data, bad_ctx in ((data + b"x", PQ_SIG_CONTEXT), (data, b"mas-kontextus")):
+                try:
+                    pub.verify(sig, bad_data, bad_ctx)
+                    raise AssertionError(name + " (módosítás nem lett elutasítva)")
+                except P.InvalidSignature:
+                    pass
+            done.append(f"{name}: kulcsgenerálás, darabolt (külső-μ) aláírás, szabványos ellenőrzés, módosítás-elutasítás")
         a = P.Argon2id(salt=b"\x01" * 16, length=32, iterations=1, lanes=1, memory_cost=64).derive(b"x")
         b = P.Argon2id(salt=b"\x02" * 16, length=32, iterations=1, lanes=1, memory_cost=64).derive(b"x")
         assert a != b and len(a) == 32, "Argon2id"
@@ -4706,8 +4729,8 @@ def pq_read_small(path, limit=65536):
         raise PqError("Ez nem szöveges kulcsfájl.")
 
 
-def pq_fp(kem_id, pk):
-    return hashlib.sha256(b"PQENC-v1/key\x00" + kem_id.to_bytes(2, "big") + pk).digest()
+def pq_fp(kem_id, pk, sig=False):
+    return hashlib.sha256((b"PQENC-v1/sigkey\x00" if sig else b"PQENC-v1/key\x00") + kem_id.to_bytes(2, "big") + pk).digest()
 
 
 def pq_fp_text(fp):
@@ -4737,14 +4760,41 @@ def pq_derive_pw(P, pw, salt, m, i, p):
         pq_wipe(pb)
 
 
-def pq_key_head(kind, kem_id, pk, name):
+def pq_key_head(kind, kem_id, pk, name, ext=b""):
     nb = name.encode("utf-8")
-    return (PQ_KEY_MAGIC + bytes([PQ_KEY_VERSION, kind]) + kem_id.to_bytes(2, "big") + (0).to_bytes(2, "big")
+    return (PQ_KEY_MAGIC + bytes([PQ_KEY_VERSION, kind]) + kem_id.to_bytes(2, "big") + len(ext).to_bytes(2, "big") + ext
             + len(pk).to_bytes(2, "big") + pk + bytes([len(nb)]) + nb)
 
 
-def pq_key_parse(raw, want_kind):
+def pq_ext_pack(items):
+    """Kiterjesztés-mezők: (típus u8, hossz u8, érték) sorozat; típus 1 = e-mail cím."""
+    out = b""
+    for t, v in items.items():
+        vb = v.encode("utf-8")
+        if len(vb) > 255:
+            raise PqError("Egy kiterjesztés-mező túl hosszú.")
+        out += bytes([t, len(vb)]) + vb
+    return out
+
+
+def pq_ext_get(ext, t):
+    i = 0
+    while i + 2 <= len(ext):
+        ty, ln = ext[i], ext[i + 1]
+        if i + 2 + ln > len(ext):
+            return None
+        if ty == t:
+            try:
+                return ext[i + 2:i + 2 + ln].decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        i += 2 + ln
+    return None
+
+
+def pq_key_parse(raw, want_kind, registry=None, seed_len=64):
     import hmac as hmac_std
+    registry = registry or PQ_KEMS
     if len(raw) < 64:
         raise PqError("A kulcsfájl sérült vagy csonka.")
     body, chk = raw[:-32], raw[-32:]
@@ -4758,19 +4808,21 @@ def pq_key_parse(raw, want_kind):
     if r.u8() != want_kind:
         raise PqError("Nem a várt típusú kulcs (nyilvános/titkos).")
     kem_id = r.u16()
-    if kem_id not in PQ_KEMS:
+    if kem_id not in registry:
         raise PqError("A kulcs ismeretlen algoritmusú.")
-    r.take(r.u16())                                       # kiterjesztések: az ismeretleneket kihagyjuk (a checksum védi)
+    ext = r.take(r.u16())                                 # kiterjesztések: az ismeretleneket kihagyjuk (a checksum védi)
     pk_len = r.u16()
-    if pk_len != PQ_KEMS[kem_id][1]:
+    if pk_len != registry[kem_id][1]:
         raise PqError("A nyilvános kulcs mérete hibás.")
     pk = r.take(pk_len)
     try:
         name = r.take(r.u8()).decode("utf-8")
     except UnicodeDecodeError:
         raise PqError("A kulcs neve hibás.")
-    info = {"kem_id": kem_id, "kem": PQ_KEMS[kem_id][0], "pk": pk, "name": name, "fp": pq_fp(kem_id, pk)}
-    if want_kind == 1:
+    sig = want_kind in (PQ_K_SPUB, PQ_K_SPRIV)
+    info = {"kem_id": kem_id, "kem": registry[kem_id][0], "pk": pk, "name": name, "fp": pq_fp(kem_id, pk, sig),
+            "email": pq_ext_get(ext, 1)}
+    if want_kind in (PQ_K_PUB, PQ_K_SPUB):
         if r.i != len(body):
             raise PqError("A nyilvános kulcsfájl végén ismeretlen adat van.")
         return info
@@ -4785,7 +4837,7 @@ def pq_key_parse(raw, want_kind):
     info["nonce"] = r.take(12)
     info["aad"] = body[:r.i]
     ct_len = r.u16()
-    if ct_len != 64 + 16:
+    if ct_len != seed_len + 16:
         raise PqError("A titkos kulcs mérete hibás.")
     info["ct"] = r.take(ct_len)
     if r.i != len(body):
@@ -5229,6 +5281,290 @@ def pq_decrypt(src, target, priv_path=None, key_password=None, file_password=Non
     if log:
         log("A visszafejtés kész, az adatok épségét ellenőriztem.")
     return result
+
+
+# -- digitális aláírás: ML-DSA (NIST FIPS 204), különálló aláírásfájl (.pqsig), darabolt feldolgozással
+PQ_LABEL_SPUB, PQ_LABEL_SPRIV, PQ_LABEL_SIG = "PQENC SIGNING PUBLIC KEY", "PQENC ENCRYPTED SIGNING PRIVATE KEY", "PQENC SIGNATURE"
+PQ_SIG_MAX_META = 8192
+
+
+def pq_key_type(path):
+    txt = pq_read_small(path)
+    for label, typ in ((PQ_LABEL_PRIV, "kem-priv"), (PQ_LABEL_PUB, "kem-pub"), (PQ_LABEL_SPRIV, "sig-priv"),
+                       (PQ_LABEL_SPUB, "sig-pub")):
+        if f"-----BEGIN {label}-----" in txt:
+            return typ
+    raise PqError("Ez nem ismert típusú kulcsfájl.")
+
+
+def pq_clean_text(s, maxlen, what):
+    s = (s or "").strip() if isinstance(s, str) or s is None else ""
+    if len(s.encode("utf-8")) > maxlen or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise PqError(f"A(z) {what} legfeljebb {maxlen} bájt lehet, vezérlőkarakter nélkül.")
+    return s
+
+
+def pq_clean_email(s):
+    s = pq_clean_text(s, 254, "e-mail cím")
+    if s and not re.fullmatch(r"[^@\s<>]{1,64}@[^@\s<>]+\.[^@\s<>]+", s):
+        raise PqError("Az e-mail cím formátuma hibás.")
+    return s
+
+
+def pq_read_spub(path):
+    return pq_key_parse(pq_dearmor(pq_read_small(path), PQ_LABEL_SPUB), PQ_K_SPUB, PQ_SIGS, 32)
+
+
+def pq_read_spriv_info(path):
+    return pq_key_parse(pq_dearmor(pq_read_small(path), PQ_LABEL_SPRIV), PQ_K_SPRIV, PQ_SIGS, 32)
+
+
+def pq_sig_generate(sig_id, name, email, password, priv_path, pub_path, log=None):
+    P = pq_crypto()
+    if sig_id not in PQ_SIGS:
+        raise PqError("Ismeretlen aláíró algoritmus.")
+    name = pq_clean_text(name, 200, "kulcsnév")
+    if not name:
+        raise PqError("Adj a kulcsnak nevet.")
+    email = pq_clean_email(email)
+    pq_check_password(password)
+    priv_path, pub_path = os.path.abspath(priv_path), os.path.abspath(pub_path)
+    if priv_path == pub_path:
+        raise PqError("A titkos és a nyilvános kulcs különböző fájl legyen.")
+    for p in (priv_path, pub_path):
+        if os.path.lexists(p):
+            raise PqError(f"Ez a fájl már létezik, a program nem írja felül: {os.path.basename(p)}")
+    ext = pq_ext_pack({1: email}) if email else b""
+    seed = bytearray()
+    try:
+        try:
+            sk = P.sig_priv[sig_id].generate()
+            pk = sk.public_key().public_bytes_raw()
+            seed = bytearray(sk.private_bytes_raw())
+        except Exception as e:  # noqa: BLE001
+            raise PqError(f"A kulcsgenerálás nem sikerült ({type(e).__name__}).")
+        raw_priv = pq_seal_private(P, pq_key_head(PQ_K_SPRIV, sig_id, pk, name, ext), seed, password)
+        pub_body = pq_key_head(PQ_K_SPUB, sig_id, pk, name, ext)
+        raw_pub = pub_body + hashlib.sha256(pub_body).digest()
+        with PqAtomicFile(priv_path, 0o600) as f:
+            f.write(pq_armor(PQ_LABEL_SPRIV, raw_priv).encode("ascii"))
+            f.commit()
+        try:
+            with PqAtomicFile(pub_path, 0o644) as f:
+                f.write(pq_armor(PQ_LABEL_SPUB, raw_pub).encode("ascii"))
+                f.commit()
+        except PqError:
+            try:
+                os.unlink(priv_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        pq_wipe(seed)
+    if log:
+        log(f"Aláíró kulcspár létrehozva: {PQ_SIGS[sig_id][0]}")
+    return {"alg": PQ_SIGS[sig_id][0], "fp": pq_fp(sig_id, pk, True), "name": name, "email": email}
+
+
+def pq_sunlock(path, password):
+    P = pq_crypto()
+    info = pq_read_spriv_info(path)
+    key = pq_derive_pw(P, password or "", info["salt"], info["m"], info["i"], info["p"])
+    try:
+        seed = P.AESGCM(key).decrypt(info["nonce"], info["ct"], info["aad"])
+    except P.InvalidTag:
+        raise PqError("Hibás jelszó, vagy a kulcsfájl sérült vagy módosított.")
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A titkos kulcs feloldása nem sikerült ({type(e).__name__}).")
+    try:
+        sk = P.sig_priv[info["kem_id"]].from_seed_bytes(seed)
+        if sk.public_key().public_bytes_raw() != info["pk"]:
+            raise PqError("A kulcsfájl belső ellenőrzése sikertelen (a titkos és a nyilvános kulcs nem illik össze).")
+    except PqError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"A titkos kulcs betöltése nem sikerült ({type(e).__name__}).")
+    return info, sk
+
+
+def pq_change_sign_password(path, old, new, log=None):
+    P = pq_crypto()
+    info, sk = pq_sunlock(path, old)
+    pq_check_password(new)
+    seed = bytearray(sk.private_bytes_raw())
+    try:
+        ext = pq_ext_pack({1: info["email"]}) if info["email"] else b""
+        raw = pq_seal_private(P, pq_key_head(PQ_K_SPRIV, info["kem_id"], info["pk"], info["name"], ext), seed, new)
+    finally:
+        pq_wipe(seed)
+    with PqAtomicFile(os.path.abspath(path), 0o600, overwrite=True) as f:
+        f.write(pq_armor(PQ_LABEL_SPRIV, raw).encode("ascii"))
+        f.commit()
+    if log:
+        log("Az aláíró titkos kulcs jelszava megváltozott.")
+
+
+def pq_change_any_password(path, old, new, log=None):
+    t = pq_key_type(path)
+    if t == "sig-priv":
+        return pq_change_sign_password(path, old, new, log)
+    if t == "kem-priv":
+        return pq_change_password(path, old, new, log)
+    raise PqError("A jelszót csak titkos kulcsfájlnál lehet módosítani.")
+
+
+def pq_sig_parse(raw):
+    import hmac as hmac_std
+    if len(raw) < 64:
+        raise PqError("Az aláírásfájl sérült vagy csonka.")
+    body, chk = raw[:-32], raw[-32:]
+    if not hmac_std.compare_digest(hashlib.sha256(body).digest(), chk):
+        raise PqError("Az aláírásfájl sérült (az ellenőrző összeg nem egyezik).")
+    r = _Rd(body)
+    if r.take(4) != PQ_SIG_MAGIC:
+        raise PqError("Ez nem aláírásfájl.")
+    if r.u8() != PQ_SIG_VERSION:
+        raise PqError("Az aláírásfájl formátumverziója ismeretlen: újabb programverzió kell hozzá.")
+    alg = r.u16()
+    if alg not in PQ_SIGS:
+        raise PqError("Az aláírás ismeretlen algoritmusú.")
+    if r.u16() != PQ_SIGS[alg][1]:
+        raise PqError("Az aláíró kulcs mérete hibás.")
+    pk = r.take(PQ_SIGS[alg][1])
+    ml = r.u32()
+    if not 2 <= ml <= PQ_SIG_MAX_META:
+        raise PqError("Az aláírás adatmezője érvénytelen méretű.")
+    meta = r.take(ml)
+    if r.u16() != PQ_SIGS[alg][2]:
+        raise PqError("Az aláírás mérete hibás.")
+    sig = r.take(PQ_SIGS[alg][2])
+    if r.i != len(body):
+        raise PqError("Az aláírásfájl végén ismeretlen adat van.")
+    return {"alg": alg, "pk": pk, "meta": meta, "sig": sig}
+
+
+def pq_sig_parse_meta(mb):
+    try:
+        m = json.loads(mb.decode("utf-8"), object_pairs_hook=_pq_dups)
+    except (UnicodeDecodeError, ValueError):
+        raise PqError("Az aláírás adatai hibásak.")
+    if not isinstance(m, dict) or m.get("v") != 1:
+        raise PqError("Az aláírás adatai újabb formátumúak: frissítsd a programot.")
+    size = m.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise PqError("Az aláírásban a fájlméret érvénytelen.")
+    out = {"size": size}
+    for k, mx in (("file", 255), ("name", 200), ("email", 254), ("time", 40)):
+        if k in m:
+            if not isinstance(m[k], str):
+                raise PqError("Az aláírás adatai hibásak.")
+            out[k] = pq_clean_text(m[k], mx, "aláírási adat")
+    return out
+
+
+def pq_mu(P, pub, mb, src, expected, progress=None, cancel=None):
+    """A fájl μ-értéke (ML-DSA külső-μ mód), darabolva beolvasva; a memóriahasználat a fájlmérettől független."""
+    h = P.MuHasher(pub, PQ_SIG_CONTEXT)
+    h.update(b"PQSIG-v1\x00" + len(mb).to_bytes(4, "big") + mb)
+    total = 0
+    try:
+        with open(src, "rb") as f:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise PqError("A művelet megszakítva.")
+                block = f.read(1 << 20)
+                if not block:
+                    break
+                h.update(block)
+                total += len(block)
+                if progress:
+                    progress(total, expected)
+    except OSError as e:
+        raise PqError(f"A fájl olvasása nem sikerült: {e.strerror or e}")
+    if total != expected:
+        raise PqError(f"A fájl mérete ({total} bájt) nem egyezik az aláírtéval ({expected} bájt): csonka, módosított vagy közben változó fájl.")
+    return h.finalize()
+
+
+def pq_sign(src, out, key_path, password, name=None, email=None, progress=None, log=None, cancel=None, overwrite=False):
+    """Fájl aláírása. A név és az e-mail cím opcionális, az aláírás részeként védett (módosítás érvényteleníti)."""
+    P = pq_crypto()
+    src, out = os.path.abspath(src), os.path.abspath(out)
+    if not os.path.isfile(src):
+        raise PqError("Csak fájl írható alá (mappát előbb titkosíts, vagy csomagold egyetlen fájlba).")
+    name, email = pq_clean_text(name, 200, "aláíró neve"), pq_clean_email(email)
+    try:
+        info, sk = pq_sunlock(key_path, password)
+        size = os.path.getsize(src)
+        meta = {"v": 1, "file": os.path.basename(src)[:255], "size": size,
+                "time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if name:
+            meta["name"] = name
+        if email:
+            meta["email"] = email
+        mb = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        pub = sk.public_key()
+        mu = pq_mu(P, pub, mb, src, size, progress, cancel)
+        sig = sk.sign_mu(mu)
+        try:
+            pub.verify_mu(sig, mu)                              # hibafelismerés: a frissen készült aláírást azonnal ellenőrizzük
+        except P.InvalidSignature:
+            raise PqError("Belső hiba: a frissen készült aláírás ellenőrzése sikertelen, nem mentem el.")
+        body = (PQ_SIG_MAGIC + bytes([PQ_SIG_VERSION]) + info["kem_id"].to_bytes(2, "big") + len(info["pk"]).to_bytes(2, "big")
+                + info["pk"] + len(mb).to_bytes(4, "big") + mb + len(sig).to_bytes(2, "big") + sig)
+        with PqAtomicFile(out, 0o644, overwrite) as f:
+            f.write(pq_armor(PQ_LABEL_SIG, body + hashlib.sha256(body).digest()).encode("ascii"))
+            f.commit()
+    except PqError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"Az aláírás váratlan hibával leállt ({type(e).__name__}).")
+    if log:
+        log("Az aláírás elkészült: " + os.path.basename(out))
+    return {"out": out, "fp": info["fp"], "alg": info["kem"], "meta": pq_sig_parse_meta(mb)}
+
+
+def pq_sig_inspect(sigpath):
+    """Az aláírásfájl adatai megjelenítéshez. FIGYELEM: hitelességük csak az ellenőrzés után biztos."""
+    sg = pq_sig_parse(pq_dearmor(pq_read_small(sigpath, 65536), PQ_LABEL_SIG))
+    return {"alg": PQ_SIGS[sg["alg"]][0], "fp": pq_fp(sg["alg"], sg["pk"], True), "meta": pq_sig_parse_meta(sg["meta"])}
+
+
+def pq_verify(src, sigpath, trusted_pub=None, progress=None, log=None, cancel=None):
+    """Aláírás ellenőrzése. Hibás vagy hamis aláírásnál kivételt dob. trusted: egyezik-e a megadott megbízható kulccsal."""
+    P = pq_crypto()
+    src = os.path.abspath(src)
+    try:
+        sg = pq_sig_parse(pq_dearmor(pq_read_small(sigpath, 65536), PQ_LABEL_SIG))
+        meta = pq_sig_parse_meta(sg["meta"])
+        try:
+            pub = P.sig_pub[sg["alg"]].from_public_bytes(sg["pk"])
+        except Exception as e:  # noqa: BLE001
+            raise PqError(f"Az aláíró kulcs érvénytelen ({type(e).__name__}).")
+        fp = pq_fp(sg["alg"], sg["pk"], True)
+        trusted = False
+        if trusted_pub:
+            tp = pq_read_spub(trusted_pub)
+            if tp["fp"] != fp:
+                raise PqError("Az aláíró kulcsa nem egyezik a megadott megbízható kulccsal (az ujjlenyomat más).")
+            trusted = True
+        if not os.path.isfile(src):
+            raise PqError("Az ellenőrizendő fájl nem található.")
+        size = os.path.getsize(src)
+        if size != meta["size"]:
+            raise PqError(f"A fájl mérete ({size} bájt) nem egyezik az aláírtéval ({meta['size']} bájt): csonka vagy módosított fájl.")
+        mu = pq_mu(P, pub, sg["meta"], src, size, progress, cancel)
+        try:
+            pub.verify_mu(sg["sig"], mu)
+        except P.InvalidSignature:
+            raise PqError("AZ ALÁÍRÁS ÉRVÉNYTELEN: a fájl módosult, vagy az aláírás nem ehhez a fájlhoz tartozik, vagy hamisított.")
+    except PqError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PqError(f"Az ellenőrzés váratlan hibával leállt ({type(e).__name__}).")
+    if log:
+        log("Az aláírás érvényes.")
+    return {"alg": PQ_SIGS[sg["alg"]][0], "fp": fp, "meta": meta, "trusted": trusted}
 
 
 OPS = {"login": op_login, "pkg": op_pkg, "sv_setup": op_sv_setup, "deb": op_deb, "debremove": op_debremove,
@@ -7202,7 +7538,7 @@ def gui_main(helper=None, run=True):
             nb.append_page(self.cr_tab_volumes(), Gtk.Label(label="Kötetek"))
             nb.append_page(self.cr_tab_create(), Gtk.Label(label="Új kötet létrehozása"))
             nb.append_page(self.cr_tab_age(), Gtk.Label(label="Fájl és mappa (age)"))
-            nb.append_page(self.cr_tab_pq(), Gtk.Label(label="Posztkvantum (ML-KEM)"))
+            nb.append_page(self.cr_tab_pq(), Gtk.Label(label="Posztkvantum"))
             b.pack_start(nb, True, True, 0)
             self.cr_keys = []
             self.cr_reload()
@@ -9008,13 +9344,15 @@ def gui_main(helper=None, run=True):
             bar.pack_start(self.pq_b_setup, False, False, 0)
             bar.pack_start(self.pq_b_check, False, False, 0)
             v.pack_start(bar, False, False, 0)
-            v.pack_start(self.lab("Szabványos ML-KEM (NIST FIPS 203) kulcsegységesítés és AES-256-GCM adattitkosítás. Fájlokat és "
+            v.pack_start(self.lab("Szabványos ML-KEM (NIST FIPS 203) kulcsegységesítés, AES-256-GCM adattitkosítás és ML-DSA (NIST FIPS 204) digitális aláírás. Fájlokat és "
                                   "mappákat titkosít egy vagy több címzett nyilvános kulcsára és/vagy jelszóval; a nagy fájlokat "
                                   "darabolva dolgozza fel, a visszafejtés a teljes fájl hitelesítése után hozza létre a kimenetet."),
                          False, False, 0)
             nb = Gtk.Notebook()
             nb.append_page(self.pq_tab_encrypt(), Gtk.Label(label="Titkosítás"))
             nb.append_page(self.pq_tab_decrypt(), Gtk.Label(label="Visszafejtés"))
+            nb.append_page(self.pq_tab_sign(), Gtk.Label(label="Aláírás"))
+            nb.append_page(self.pq_tab_verify(), Gtk.Label(label="Aláírás ellenőrzése"))
             nb.append_page(self.pq_tab_keys(), Gtk.Label(label="Kulcsok"))
             nb.append_page(self.pq_tab_info(), Gtk.Label(label="Biztonsági információ"))
             v.pack_start(nb, True, True, 0)
@@ -9033,10 +9371,10 @@ def gui_main(helper=None, run=True):
             self.pq_ok = st["ok"]
             if st["ok"]:
                 self.pq_stat.set_text(f"● Posztkvantum modul: kész (pyca/cryptography {st['version']}), az önteszt sikeres "
-                                      f"({len(st['checks'])} ellenőrzés: HKDF és AES-256-GCM tesztvektorok, ML-KEM-768/1024, Argon2id).")
+                                      f"({len(st['checks'])} ellenőrzés: HKDF és AES-256-GCM tesztvektorok, ML-KEM-768/1024, ML-DSA-44/65/87, Argon2id).")
             else:
                 self.pq_stat.set_text("⚠ Posztkvantum modul: " + st["msg"])
-            for w in (self.pq_b_enc, self.pq_b_dec, self.pq_b_gen, self.pq_b_chpw):
+            for w in (self.pq_b_enc, self.pq_b_dec, self.pq_b_gen, self.pq_b_chpw, self.pq_b_sign, self.pq_b_verify, self.pq_b_sgen):
                 w.set_sensitive(st["ok"])
             return False
 
@@ -9272,12 +9610,14 @@ def gui_main(helper=None, run=True):
             v.pack_start(self.lab("A kulcspár két részből áll: a titkos kulcsfájlt (.pqkey) a program jelszóval védve tárolja, és senkinek "
                                   "nem szabad odaadni; a nyilvános kulcsot (.pqpub) szabadon megoszthatod: aki ezzel titkosít neked, "
                                   "azt csak a te titkos kulcsod és jelszavad fejti vissza. A titkos kulcs és a jelszó nélkül az adatok "
-                                  "nem állíthatók vissza, ezért készíts biztonsági mentést a kulcsfájlról."), False, False, 0)
+                                  "nem állíthatók vissza, ezért készíts biztonsági mentést a kulcsfájlról. Aláíráshoz külön aláíró kulcspár (.pqskey és "
+                                  ".pqspub) szolgál; az „Új kulcspár” a titkosításhoz való."), False, False, 0)
             bar = Gtk.Box(spacing=8)
             self.pq_b_gen = self.btn("Új kulcspár készítése…", self.pq_keygen)
             self.pq_b_show = self.btn("Kulcs adatai…", self.pq_keyinfo)
+            self.pq_b_sgen = self.btn("Új aláíró kulcspár készítése…", self.pq_sgen)
             self.pq_b_chpw = self.btn("Titkos kulcs jelszavának módosítása…", self.pq_chpw)
-            for w in (self.pq_b_gen, self.pq_b_show, self.pq_b_chpw):
+            for w in (self.pq_b_gen, self.pq_b_sgen, self.pq_b_show, self.pq_b_chpw):
                 bar.pack_start(w, False, False, 0)
             v.pack_start(bar, False, False, 0)
             return v
@@ -9366,22 +9706,6 @@ def gui_main(helper=None, run=True):
                          "FIGYELEM: a titkos kulcsfájl és a jelszó nélkül a titkosított adatok nem állíthatók vissza. Készíts "
                          "biztonsági mentést a kulcsfájlról, és a jelszót őrizd biztonságos helyen.")
 
-        def pq_keyinfo(self, *_):
-            path = self.ag_choose("Kulcsfájl (.pqkey vagy .pqpub)", "open")
-            if not path:
-                return
-            try:
-                txt = pq_read_small(path)
-                if "PQENC ENCRYPTED PRIVATE KEY" in txt:
-                    i, kind = pq_read_priv_info(path), "titkos kulcs (jelszóval védett)"
-                else:
-                    i, kind = pq_read_pub(path), "nyilvános kulcs"
-            except PqError as e:
-                self.say(1, str(e))
-                return
-            self.pq_show("Kulcs adatai", f"Típus: {kind}\nNév: {i['name']}\nAlgoritmus: {i['kem']} (NIST FIPS 203)\n"
-                         f"Ujjlenyomat: {pq_fp_text(i['fp'])}\nFájl: {path}")
-
         def pq_chpw(self, *_):
             d, area = self.xp_dialog("Titkos kulcs jelszavának módosítása", "crypto", "", "Módosítás")
             d.set_default_size(540, -1)
@@ -9417,9 +9741,261 @@ def gui_main(helper=None, run=True):
                 break
             path, old, new = e_key.get_text().strip(), o.get_text(), n1.get_text()
             d.destroy()
-            res = self.pq_run("Jelszó módosítása", lambda progress, cancel, log: (pq_change_password(path, old, new, log) or
+            res = self.pq_run("Jelszó módosítása", lambda progress, cancel, log: (pq_change_any_password(path, old, new, log) or
                                                                                   "A titkos kulcs jelszava megváltozott."))
             self.pq_report(res)
+
+        # --- digitális aláírás (ML-DSA, különálló .pqsig fájl)
+        def pq_tab_sign(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            v.pack_start(g, False, False, 0)
+            self.pq_s_src = Gtk.Entry()
+            self.ag_path_row(g, 0, "Aláírandó fájl", self.pq_s_src, "open", "/elérési/út/fajl")
+            self.pq_s_key = Gtk.Entry()
+            self.ag_path_row(g, 1, "Aláíró titkos kulcs", self.pq_s_key, "open", "/elérési/út/kulcs.pqskey")
+            self.pq_s_pw = Gtk.Entry()
+            self.pq_s_pw.set_visibility(False)
+            self.pq_s_pw.set_hexpand(True)
+            g.attach(Gtk.Label(label="Kulcs jelszava:", xalign=1), 0, 2, 1, 1)
+            g.attach(self.pq_s_pw, 1, 2, 1, 1)
+            self.pq_s_withid = Gtk.CheckButton(label="Az aláíró nevét és e-mail címét is beleírom az aláírásba (nem kötelező)")
+            self.pq_s_withid.set_active(True)
+            g.attach(self.pq_s_withid, 1, 3, 1, 1)
+            self.pq_s_name, self.pq_s_mail = Gtk.Entry(), Gtk.Entry()
+            self.pq_s_name.set_placeholder_text("pl. Kovács Anna")
+            self.pq_s_mail.set_placeholder_text("pl. anna@example.org")
+            for r, (t, w) in enumerate((("Aláíró neve:", self.pq_s_name), ("E-mail cím:", self.pq_s_mail)), start=4):
+                g.attach(Gtk.Label(label=t, xalign=1), 0, r, 1, 1)
+                w.set_hexpand(True)
+                g.attach(w, 1, r, 1, 1)
+
+            def withid_changed(*_):
+                for w in (self.pq_s_name, self.pq_s_mail):
+                    w.set_sensitive(self.pq_s_withid.get_active())
+            self.pq_s_withid.connect("toggled", withid_changed)
+            self.pq_s_key.connect("changed", self.pq_s_keychanged)
+            self.pq_s_out = Gtk.Entry()
+            self.ag_path_row(g, 6, "Aláírásfájl", self.pq_s_out, "save", "üresen hagyva: a fájl neve + .pqsig")
+            self.pq_b_sign = self.btn("Aláírás", self.pq_sign_do)
+            v.pack_start(self.pq_b_sign, False, False, 0)
+            v.pack_start(self.lab("Az aláírás különálló .pqsig fájl: az aláírt fájlt nem módosítja, a címzettnek a kettőt együtt kell átadni. "
+                                  "A megadott név és e-mail cím az aláírás védett része (utólagos módosításuk érvényteleníti az aláírást), "
+                                  "de ezeket az aláíró állítja: a program nem hitelesíti a személyazonosságot."), False, False, 0)
+            return v
+
+        def pq_s_keychanged(self, *_):
+            p = self.pq_s_key.get_text().strip()
+            if not p or not os.path.isfile(p):
+                return
+            try:
+                info = pq_read_spriv_info(p)
+            except PqError:
+                return
+            if not self.pq_s_name.get_text().strip():
+                self.pq_s_name.set_text(info["name"])
+            if not self.pq_s_mail.get_text().strip() and info.get("email"):
+                self.pq_s_mail.set_text(info["email"])
+
+        def pq_sign_do(self, *_):
+            src, key, pw = self.pq_s_src.get_text().strip(), self.pq_s_key.get_text().strip(), self.pq_s_pw.get_text()
+            msg = ""
+            if not src:
+                msg = "Add meg az aláírandó fájl útvonalát."
+            elif not key:
+                msg = "Add meg az aláíró titkos kulcsfájlt."
+            elif not pw:
+                msg = "Add meg a kulcs jelszavát."
+            if msg:
+                self.say(1, msg)
+                return
+            withid = self.pq_s_withid.get_active()
+            name = self.pq_s_name.get_text().strip() if withid else None
+            mail = self.pq_s_mail.get_text().strip() if withid else None
+            out = self.pq_s_out.get_text().strip() or (src + ".pqsig")
+            self.pq_s_pw.set_text("")
+            holder = {}
+
+            def work(progress, cancel, log):
+                holder.update(pq_sign(src, out, key, pw, name=name, email=mail, progress=progress, log=log, cancel=cancel))
+                return "Aláírva: " + holder["out"]
+            res = self.pq_run("Aláírás", work)
+            self.pq_report(res)
+            if "msg" in res and holder:
+                m = holder["meta"]
+                who = ", ".join(x for x in (m.get("name"), m.get("email")) if x) or "(nincs megadva)"
+                self.pq_show("Az aláírás elkészült",
+                             f"Aláírásfájl:\n{holder['out']}\n\nAlgoritmus: {holder['alg']} (NIST FIPS 204)\n"
+                             f"Az aláíró kulcs ujjlenyomata:\n{pq_fp_text(holder['fp'])}\n\nAz aláírásba írt adatok: {who}\n"
+                             f"Fájl: {m['file']} ({m['size']} bájt)\nIdőpont (a te géped órája szerint): {m['time']}\n\n"
+                             "Az ellenőrzéshez a címzettnek az aláírt fájl, a .pqsig fájl és lehetőleg az aláíró nyilvános kulcsa (.pqspub) "
+                             "kell. A kulcs ujjlenyomatát érdemes külön csatornán (például telefonon) megerősíteni.")
+
+        def pq_tab_verify(self):
+            v = Gtk.Box(orientation=V, spacing=8)
+            v.set_border_width(10)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            v.pack_start(g, False, False, 0)
+            self.pq_v_src, self.pq_v_sig, self.pq_v_trust = Gtk.Entry(), Gtk.Entry(), Gtk.Entry()
+            self.ag_path_row(g, 0, "Ellenőrizendő fájl", self.pq_v_src, "open", "/elérési/út/fajl")
+            self.ag_path_row(g, 1, "Aláírásfájl (.pqsig)", self.pq_v_sig, "open", "/elérési/út/fajl.pqsig")
+            self.pq_v_info = Gtk.Label(xalign=0)
+            self.pq_v_info.set_line_wrap(True)
+            self.pq_v_info.set_max_width_chars(80)
+            g.attach(self.pq_v_info, 1, 2, 1, 1)
+            self.ag_path_row(g, 3, "Megbízható aláíró kulcs\n(.pqspub, nem kötelező)", self.pq_v_trust, "open", "/elérési/út/aláíró.pqspub")
+            self.pq_v_src.connect("changed", self.pq_v_changed)
+            self.pq_v_sig.connect("changed", self.pq_v_changed)
+            self.pq_b_verify = self.btn("Ellenőrzés", self.pq_verify_do)
+            v.pack_start(self.pq_b_verify, False, False, 0)
+            v.pack_start(self.lab("Ha megadod az aláíró megbízható nyilvános kulcsát, a program azt is ellenőrzi, hogy az aláírás tőle származik. "
+                                  "Enélkül az aláírás csak matematikailag ellenőrizhető: ilyenkor az ujjlenyomatot kell külön egyeztetni "
+                                  "az aláíróval."), False, False, 0)
+            return v
+
+        def pq_v_changed(self, *_):
+            src, sig = self.pq_v_src.get_text().strip(), self.pq_v_sig.get_text().strip()
+            if src and not sig and os.path.isfile(src + ".pqsig"):
+                self.pq_v_sig.set_text(src + ".pqsig")
+                return
+            if not sig or not os.path.isfile(sig):
+                self.pq_v_info.set_text("")
+                return
+            try:
+                i = pq_sig_inspect(sig)
+            except PqError as e:
+                self.pq_v_info.set_text(f"⚠ {e}")
+                return
+            m = i["meta"]
+            who = ", ".join(x for x in (m.get("name"), m.get("email")) if x) or "nincs megadva"
+            self.pq_v_info.set_text(f"Az aláírásfájl szerint (még ellenőrizetlen): aláíró: {who} · {i['alg']} · "
+                                    f"kulcs ujjlenyomata: {pq_fp_text(i['fp'])}")
+
+        def pq_verify_do(self, *_):
+            src, sig, trust = self.pq_v_src.get_text().strip(), self.pq_v_sig.get_text().strip(), self.pq_v_trust.get_text().strip()
+            if not src or not sig:
+                self.say(1, "Add meg az ellenőrizendő fájlt és az aláírásfájlt.")
+                return
+            holder = {}
+
+            def work(progress, cancel, log):
+                holder.update(pq_verify(src, sig, trusted_pub=trust or None, progress=progress, log=log, cancel=cancel))
+                return "Az aláírás érvényes."
+            res = self.pq_run("Aláírás ellenőrzése", work)
+            if "err" in res:
+                self.say(1, res["err"])
+                self.pq_show("Az aláírás NEM fogadható el", res["err"])
+                return
+            self.say(0, "Az aláírás érvényes.")
+            m = holder["meta"]
+            who = ", ".join(x for x in (m.get("name"), m.get("email")) if x) or "(az aláíró nem adott meg adatot)"
+            trusted = ("IGEN: az aláírás a megadott megbízható kulccsal készült." if holder["trusted"] else
+                       "NEM ELLENŐRZÖTT: megbízható kulcsot nem adtál meg. Az aláírás matematikailag érvényes, de azt, hogy a kulcs kié, "
+                       "az ujjlenyomat külön csatornán történő egyeztetésével kell megerősítened.")
+            self.pq_show("Az aláírás érvényes",
+                         f"✔ A fájl tartalma megegyezik azzal, amit az aláíró kulcs birtokosa aláírt.\n\nAlgoritmus: {holder['alg']} (NIST FIPS 204)\n"
+                         f"Az aláíró kulcs ujjlenyomata:\n{pq_fp_text(holder['fp'])}\n\nMegbízható kulcs: {trusted}\n\n"
+                         f"Az aláíró által megadott adatok (nem hitelesített személyazonosság): {who}\n"
+                         f"Aláírt fájlnév: {m.get('file', '?')} ({m['size']} bájt)\n"
+                         f"Időpont az aláíró gépének órája szerint (nem hiteles időbélyeg): {m.get('time', '?')}")
+
+        def pq_sgen(self, *_):
+            d, area = self.xp_dialog("Új aláíró kulcspár", "crypto",
+                                     "A titkos kulcs jelszóval védve kerül a fájlba (Argon2id + AES-256-GCM).", "Létrehozás")
+            d.set_default_size(560, -1)
+            g = Gtk.Grid(column_spacing=10, row_spacing=8)
+            g.set_border_width(16)
+            area.pack_start(g, True, True, 0)
+            e_name, e_mail = Gtk.Entry(), Gtk.Entry()
+            e_name.set_placeholder_text("pl. Anna aláíró kulcsa")
+            e_mail.set_placeholder_text("nem kötelező, pl. anna@example.org")
+            cb = Gtk.ComboBoxText()
+            sigs = [2, 1, 3]
+            cb.append_text("ML-DSA-65 (NIST 3. biztonsági kategória, ajánlott alapértelmezés)")
+            cb.append_text("ML-DSA-44 (NIST 2. biztonsági kategória, kisebb kulcsok)")
+            cb.append_text("ML-DSA-87 (NIST 5. biztonsági kategória, nagyobb kulcsok)")
+            cb.set_active(0)
+            p1, p2 = Gtk.Entry(), Gtk.Entry()
+            for e in (p1, p2):
+                e.set_visibility(False)
+            p1.set_placeholder_text(f"legalább {PQ_MIN_PASS} karakter")
+            e_dir = Gtk.Entry()
+            e_dir.set_text(os.path.join(os.path.expanduser("~"), ".config", APP_NAME, "keys"))
+            for r, (t, w) in enumerate((("Kulcs neve:", e_name), ("E-mail cím:", e_mail), ("Algoritmus:", cb), ("Jelszó:", p1),
+                                        ("Jelszó még egyszer:", p2), ("Mentés ide (mappa):", e_dir))):
+                g.attach(Gtk.Label(label=t, xalign=1), 0, r, 1, 1)
+                w.set_hexpand(True)
+                g.attach(w, 1, r, 1, 1)
+            err = Gtk.Label(xalign=0)
+            err.set_line_wrap(True)
+            err.set_margin_start(16)
+            err.set_margin_end(16)
+            area.pack_start(err, False, False, 4)
+            d.show_all()
+            while True:
+                if d.run() != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return
+                name, mail, folder = e_name.get_text().strip(), e_mail.get_text().strip(), e_dir.get_text().strip()
+                msg = ""
+                try:
+                    pq_clean_email(mail)
+                except PqError as e:
+                    msg = str(e)
+                if not msg and not name:
+                    msg = "Adj nevet a kulcsnak."
+                elif not msg and p1.get_text() != p2.get_text():
+                    msg = "A két jelszó nem egyezik."
+                elif not msg and len(p1.get_text()) < PQ_MIN_PASS:
+                    msg = f"A jelszó legalább {PQ_MIN_PASS} karakter legyen."
+                elif not msg and not folder.startswith("/"):
+                    msg = "A mappa teljes elérési út legyen."
+                if msg:
+                    err.set_markup(f'<span foreground="#b91c1c">⚠ {msg}</span>')
+                    continue
+                break
+            sid, pw = sigs[cb.get_active()], p1.get_text()
+            d.destroy()
+            base = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "alairo"
+            priv, pub = os.path.join(folder, base + ".pqskey"), os.path.join(folder, base + ".pqspub")
+
+            def work(progress, cancel, log):
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+                r = pq_sig_generate(sid, name, mail, pw, priv, pub, log)
+                return pq_fp_text(r["fp"]) + "|" + r["alg"]
+            res = self.pq_run("Aláíró kulcspár létrehozása", work)
+            if "err" in res:
+                self.say(1, res["err"])
+                return
+            fp, alg = res["msg"].split("|")
+            self.say(0, "Az aláíró kulcspár elkészült.")
+            self.pq_show("Új aláíró kulcspár", f"Az aláíró kulcspár elkészült ({alg}).\n\nTitkos kulcs (jelszóval védve):\n{priv}\n\n"
+                         f"Nyilvános kulcs (megosztható, ezzel ellenőrzik az aláírásaidat):\n{pub}\n\nUjjlenyomat:\n{fp}\n\n"
+                         "FIGYELEM: a titkos kulcsfájl és a jelszó nélkül nem tudsz aláírni, és aki hozzáfér a kulcsfájlhoz és a "
+                         "jelszóhoz, a te nevedben írhat alá. Készíts biztonsági mentést, a jelszót őrizd biztonságos helyen. "
+                         "Az ujjlenyomatot érdemes külön csatornán (például telefonon) megosztani a címzettekkel.")
+
+        def pq_keyinfo(self, *_):
+            path = self.ag_choose("Kulcsfájl (.pqkey, .pqpub, .pqskey vagy .pqspub)", "open")
+            if not path:
+                return
+            try:
+                t = pq_key_type(path)
+                if t == "kem-priv":
+                    i, kind, std = pq_read_priv_info(path), "titkosító titkos kulcs (jelszóval védett)", "FIPS 203"
+                elif t == "kem-pub":
+                    i, kind, std = pq_read_pub(path), "titkosító nyilvános kulcs", "FIPS 203"
+                elif t == "sig-priv":
+                    i, kind, std = pq_read_spriv_info(path), "aláíró titkos kulcs (jelszóval védett)", "FIPS 204"
+                else:
+                    i, kind, std = pq_read_spub(path), "aláíró nyilvános kulcs", "FIPS 204"
+            except PqError as e:
+                self.say(1, str(e))
+                return
+            mail = f"\nE-mail: {i['email']}" if i.get("email") else ""
+            self.pq_show("Kulcs adatai", f"Típus: {kind}\nNév: {i['name']}{mail}\nAlgoritmus: {i['kem']} (NIST {std})\n"
+                         f"Ujjlenyomat: {pq_fp_text(i['fp'])}\nFájl: {path}")
 
         # --- biztonsági információ
         def pq_tab_info(self):
@@ -9434,14 +10010,22 @@ def gui_main(helper=None, run=True):
                 "• Kulcsleszármaztatás: HKDF-SHA-256 (RFC 5869); a fejlécet HMAC-SHA-256 védi.\n"
                 "• Jelszóvédelem: Argon2id (RFC 9106). A titkos kulcsfájl és a jelszavas mód ezen alapul; a jelszavakat a program "
                 "sehol nem tárolja.\n"
+                "• Digitális aláírás: ML-DSA-44/65/87 (NIST FIPS 204, 2024), a NIST által szabványosított posztkvantum aláírási eljárás. "
+                "Az aláírás különálló .pqsig fájl; a nagy fájlokat az ML-DSA szabványos külső-μ (external mu) módján, darabolva dolgozza fel, "
+                "és az eredményt a szabványos ML-DSA-ellenőrzés is elfogadja.\n"
                 "• Megvalósítás: pyca/cryptography (OpenSSL-alapú), rögzített, ellenőrző összeggel védett kiadásban.\n\n"
                 "Mit jelent ez, és mit nem:\n"
                 "• Az ML-KEM-et a NIST kvantumszámítógépes támadások elleni védelemre szabványosította. Ez nem matematikai bizonyíték "
                 "arra, hogy az eljárás feltörhetetlen: a biztonság a szabvány szerinti paraméterek és a megvalósítás helyességén alapul.\n"
                 "• Ez a program nem rendelkezik FIPS 140 hitelesítéssel és független biztonsági auditon sem esett át.\n"
-                "• A program csak a szabványos ML-KEM-et használja, klasszikus (például X25519) kiegészítés nélkül. Egyes hatóságok az "
+                "• A program csak a szabványos ML-KEM-et és ML-DSA-t használja, klasszikus (például X25519, Ed25519) kiegészítés nélkül. Egyes hatóságok az "
                 "átmeneti időszakra hibrid megoldást javasolnak; a fájlformátum helyet hagy a későbbi bővítésre.\n"
-                "• A titkosítás nem igazolja a feladó kilétét: a program nem ír alá (nincs digitális aláírás).\n"
+                "• A titkosítás önmagában nem igazolja a feladó kilétét: ehhez szolgál az Aláírás fül. Az aláírás azt bizonyítja, hogy a fájlt az "
+                "aláíró kulcs birtokosa írta alá, és azóta nem módosult; hogy a kulcs kié, azt a kulcs hiteles átadása dönti el (az ujjlenyomat "
+                "külön csatornán történő egyeztetése). Hivatalos kulcshitelesítő rendszer (PKI) nincs benne.\n"
+                "• Az aláírásban megadható név és e-mail cím az aláíró állítása, a program nem hitelesíti; az aláírásban lévő időpont az "
+                "aláíró gépének órája szerinti érték, nem hiteles időbélyeg.\n"
+                "• Aláírni fájlt lehet; mappát előbb titkosítani kell, és a .pqenc fájlt lehet aláírni.\n"
                 "• A fájl fejléce nem titkosított: elárulja a tartalom típusát (fájl vagy mappa), a címzettek kulcsának azonosítóját és "
                 "megközelítőleg a méretet. A fájlnevet a titkosított fájl nem tartalmazza.\n"
                 "• A jelszavas mód szimmetrikus 256 bites kulcsot használ. A Grover-algoritmus a hatékony kulcserősséget nagyjából "
